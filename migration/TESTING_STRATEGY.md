@@ -6,13 +6,13 @@
 > - Original Node.js suite (`$env:REDIS_HOST='offline'; node --test --test-force-exit tests/anomalyDetector.test.js tests/circuitBreaker.test.js tests/connectionDrain.test.js tests/consistentHash.test.js tests/retry.test.js tests/tokenBucket.test.js`): 24/24 tests pass across 6 suites.
 > - Environment caveats: `go test -race` fails on the local Windows 32-bit MinGW GCC toolchain (`cgo: exec gcc: fork/exec C:\MinGW\bin\gcc.exe: {Illegal System DLL Relocation}`); live Redis/MongoDB integration tests (`TestRedisLua_Integration`, `TestRedisCache_Integration`, `TestMongoAnalytics_Integration`) skip cleanly when `REDIS_HOST` / `MONGO_URI` are offline/unset.
 
-This document records the migration testing strategy and reconciles the original plan with the **final Go test suite**. Where the Go implementation intentionally diverged from the Node.js prototype (most notably, omitting automatic upstream retries in `internal/proxy`), those differences are noted below.
+This document records the original migration testing plan and reconciles it with the **actually executed Go and Node.js test suites**. Sections 1, 4, 5, and 6–7 below preserve the migration-plan design; where the Go implementation intentionally diverged (most notably, omitting automatic upstream retries in `internal/proxy`) or where checks are environment-gated (`-race`, live Redis/MongoDB, `autocannon`), those distinctions are noted explicitly.
 
 ---
 
-## 1. Dual-Implementation Parity Oracle
+## 1. Dual-Implementation Parity Oracle (Migration Plan)
 
-Because the Node.js codebase remains unmodified during migration, both gateways can run sequentially on port `3000` (HTTP) and `8443` (HTTPS) against identical `backends/server.js` origins, Redis, and MongoDB instances. A black-box contract test suite (HTTP client sending requests to `http://127.0.0.1:3000`) verifies identical status codes, headers, and JSON schema keys across both implementations.
+During migration, the unmodified Node.js codebase (`src/`) and Go binary can be run sequentially on port `3000` (HTTP) and `8443` (HTTPS) against identical `backends/server.js` origins, Redis, and MongoDB instances to compare status codes, headers, and JSON schemas. *(In the automated test suite, Node.js parity is verified by running the 24 existing `tests/*.test.js` cases alongside the 14 Go packages in `go test ./...`, rather than a live dual-process oracle.)*
 
 ---
 

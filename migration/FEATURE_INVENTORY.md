@@ -1,6 +1,7 @@
 # SentinelADC Comprehensive Feature Inventory & Behaviour Specification
 
-> **Migration Status**: **Complete (Stages 0–10).** This document is retained as the pre-migration Node.js feature inventory. For verified Go endpoints and configuration, see [docs/API.md](../docs/API.md) and [docs/CONFIGURATION.md](../docs/CONFIGURATION.md).
+> **Archival Pre-Migration Specification (Stages 0–10 + 10.1–10.2 Hardening Complete).**  
+> This document is retained as the pre-migration Node.js feature inventory and initial migration proposal. Its *"Expected behaviour after migration"* notes reflect pre-migration proposals rather than final Go behavior (for example, §2.2 proposed an idempotent retry loop that the final Go proxy intentionally omitted). For verified current Go endpoints, configuration, and behavior, see [docs/API.md](../docs/API.md), [docs/CONFIGURATION.md](../docs/CONFIGURATION.md), and [docs/SUBSYSTEMS.md](../docs/SUBSYSTEMS.md).
 
 This document catalogues **every** feature in SentinelADC—major and minor—verified against the actual Node.js source code. For each feature, current quirks and expected post-migration Go behaviour are specified explicitly so no behaviour is silently lost or altered unintentionally.
 
@@ -76,7 +77,7 @@ This document catalogues **every** feature in SentinelADC—major and minor—ve
 - **Error-handling behaviour**: Only triggers on transport error; if headers were already sent, skips retry and does not send 502.
 - **Important edge cases**: If all healthy backends are in `_failedBackends`, `routingEngine.selectBackend` falls back to the full healthy list (so it may retry the same backend rather than returning 502 immediately). Also note `attempt` index is `2` and `3` during jitter calculation.
 - **Existing tests**: `tests/retry.test.js` (4 tests).
-- **Expected behaviour after migration**: Preserve idempotent-only retry guard, 3 max attempts, failed-backend exclusion, and full-jitter backoff formula using a custom retry loop around `httputil.ReverseProxy` / `http.RoundTripper` (checking `ctx.Err() == nil` before sleeping/retrying).
+- **Expected behaviour after migration *(Proposed in Plan — Omitted in Final Go)***: Preserve idempotent-only retry guard, 3 max attempts, failed-backend exclusion, and full-jitter backoff formula using a custom retry loop around `httputil.ReverseProxy` / `http.RoundTripper` (checking `ctx.Err() == nil` before sleeping/retrying). *(Note: The final Go `internal/proxy/handler.go` intentionally omitted automatic upstream retries, relying on circuit breakers, active health checks, and draining instead.)*
 
 ### 2.3 Load Balancing Strategies (`RoutingEngine` & `StrategyFactory`)
 - **Existing implementation files**: `src/routing/routingEngine.js`, `src/routing/strategyFactory.js`, `src/routing/strategies/{roundRobin,weightedRoundRobin,leastConnections,ipHash,consistentHash}.js`

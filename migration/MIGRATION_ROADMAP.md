@@ -1,7 +1,10 @@
 # Staged Node.js → Go Migration Roadmap
 
-> **Status: Complete (Stages 0–10 Completed and Approved).**  
-> All 10 stages of the SentinelADC Go migration have been implemented and verified. The original Node.js codebase in `src/` and `tests/` remains preserved as the behavioral reference.
+> **Archival Status: Complete (Stages 0–10 + Stage 10.1–10.2 Hardening & Documentation Audit Complete).**  
+> This document preserves the **original migration roadmap and planned acceptance gates**. For the final implemented architecture, testing status, and environment caveats, see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and [TESTING_STRATEGY.md](TESTING_STRATEGY.md).  
+> **Key Final Divergences & Caveats vs. Original Plan**:
+> 1. **No Automatic Proxy Retries (Stage 4)**: The Go `proxy.Handler` intentionally omits automatic upstream retries (relying on circuit breakers, active health checks, and draining instead).
+> 2. **Race Detector & Benchmarks (Stage 10)**: `go test -race ./...` could not run on the local Windows 32-bit MinGW GCC toolchain (`Illegal System DLL Relocation`) and requires a Linux/CI environment; side-by-side `autocannon` runs against the Go binary were not executed (Go `testing.B` parity benchmarks are in `cmd/sentinel/benchmark_parity_test.go`).
 
 This roadmap broke the SentinelADC rewrite into **10 small, independently verifiable stages** ordered to minimize integration risk: foundational config/state/observability first, then core proxy/LB/resilience, then security/cache/analytics, and finally TLS, Prometheus, Docker, and parity benchmarking.
 
@@ -233,7 +236,7 @@ flowchart LR
   3. Run full `TESTING_STRATEGY.md` parity suite and 4-scenario 30s/100-conn Autocannon benchmarks against `backends/server.js`.
 - **Dependencies on previous stages**: Stage 9.
 - **Expected files/packages**: `cmd/sentinel/main.go`, `Dockerfile`, `tests/integration/*`.
-- **Acceptance criteria**: Zero errors/timeouts in all 4 Autocannon scenarios; `SIGTERM` completes in-flight slow requests (`/slow`) cleanly on both HTTP and HTTPS without dropping active responses; `go test -race ./...` passes 100%.
+- **Acceptance criteria (Original Plan)**: Zero errors/timeouts in all 4 Autocannon scenarios; `SIGTERM` completes in-flight slow requests (`/slow`) cleanly on both HTTP and HTTPS without dropping active responses; `go test -race ./...` passes 100%. *(Note: in final execution, `go test ./...` and `go vet ./...` pass across all 14 packages, Go `testing.B` benchmarks were run in `cmd/sentinel/benchmark_parity_test.go`, while `-race` requires Linux/CI due to the local Windows MinGW GCC cgo limitation and `autocannon` was not re-run side-by-side.)*
 - **Unit tests**: Full package suite.
 - **Integration tests**: Graceful shutdown during `/slow` request on HTTP and HTTPS; full Docker Compose stack smoke test (`gateway` + 3 backends + Redis + Mongo).
 - **Regression tests**: Full API contract comparison against Node.js gateway.

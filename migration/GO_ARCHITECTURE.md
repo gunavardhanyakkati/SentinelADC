@@ -1,7 +1,8 @@
 # Go Architecture for SentinelADC
 
-> **Status: Implemented (Stages 0–10 Complete).**  
-> For the current canonical architecture and subsystem reference, see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and [docs/SUBSYSTEMS.md](../docs/SUBSYSTEMS.md).
+> **Archival Design Document — Implemented (Stages 0–10 + 10.1–10.2 Hardening Complete).**  
+> For the current canonical architecture, request lifecycle, and Stage 10.1–10.2 shutdown/hardening details, see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and [docs/SUBSYSTEMS.md](../docs/SUBSYSTEMS.md).  
+> **Note on Final Implementation**: Section 3's *Proxy & Idempotent Retry Execution* describes the originally proposed retry wrapper; the final `internal/proxy/handler.go` intentionally omits automatic upstream retries (relying on circuit breakers, active health checks, and draining) and uses `StopWithContext` / `App.CloseWithContext` for deadline-bounded shutdown.
 
 This document defines the idiomatic, modular Go architecture that preserves SentinelADC's Layer-7 ADC capabilities while eliminating single-threaded workarounds, shared-state races, and stream monkey-patching.
 

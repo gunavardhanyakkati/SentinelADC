@@ -1,11 +1,11 @@
 # SentinelADC Migration Progress Tracker
 
 ## Status Overview
-- **Current Stage Completed:** **Stage 10 (TLS, Graceful Shutdown, Docker, Final Integration & Benchmarks) — All Stages 0–10 Complete**
+- **Current Stage Completed:** **Stages 0–10 + Stage 10.1–10.2 Hardening & Final Documentation Audit Complete**
 - **Go Toolchain:** `go version go1.27.4 windows/amd64` (`go 1.27.4` in `go.mod`)
 - **Go Test Status:** All 14 Go packages passing (`go test ./...`), `go vet ./...` passing (0 warnings)
-- **Node.js Status:** Preserved untouched; 6 suites, 24/24 tests passing (`REDIS_HOST=offline node --test --test-force-exit tests/*.test.js`)
-- **Environment Caveats:** `go test -race` unavailable on local Windows 32-bit MinGW GCC (`Illegal System DLL Relocation`); live Redis/MongoDB integration tests and `docker build -f Dockerfile.adc` require running external services / Docker daemon.
+- **Node.js Status:** Preserved untouched; 6 suites, 24/24 tests passing (`REDIS_HOST=offline node --test --test-force-exit tests/anomalyDetector.test.js tests/circuitBreaker.test.js tests/connectionDrain.test.js tests/consistentHash.test.js tests/retry.test.js tests/tokenBucket.test.js`)
+- **Environment Caveats:** `go test -race` fails on local Windows 32-bit MinGW GCC (`Illegal System DLL Relocation`); live Redis/MongoDB integration tests and `docker build -f Dockerfile.adc` require running external services / Docker daemon.
 
 ---
 
@@ -19,11 +19,15 @@
 | **Stage 8** | Response Caching Layer (Redis + LRU + Singleflight + Vary) | **Completed & Approved** | `internal/cache/`, `cmd/sentinel/stage8_integration_test.go` |
 | **Stage 9** | Metrics, Prometheus & MongoDB Analytics | **Completed & Approved** | `internal/metrics/`, `internal/analytics/`, `cmd/sentinel/stage9_integration_test.go` |
 | **Stage 10** | TLS 1.2+, Redirect Security, Shutdown, Docker & Parity Benchmarks | **Completed & Approved** | `cmd/sentinel/main.go`, `Dockerfile.adc`, `docker-compose.go.yml`, `cmd/sentinel/stage10_integration_test.go`, `cmd/sentinel/benchmark_parity_test.go` |
+| **Stage 10.1** | Security, Proxy, JWT, XFF, `go.mod` & Deadline Hardening | **Completed & Verified** | `internal/security/{waf,jwt}.go`, `internal/proxy/handler.go`, `internal/observability/trusted_proxy.go`, `internal/analytics/worker.go`, `internal/health/monitor.go`, `go.mod` |
+| **Stage 10.2** | Shutdown Lifecycle Completion (`StopWithContext` & `App.CloseWithContext`) | **Completed & Verified** | `internal/anomaly/detector.go`, `internal/health/monitor.go`, `cmd/sentinel/main.go`, regression tests |
+| **Docs Audit** | Final Repository-Wide Documentation Audit & Update | **Completed** | `README.md`, `.env.example`, `docs/*.md`, `migration/*.md`, `benchmarks/results/baseline.md`, `dashboard/README.md` |
 
-### Stage 10 Highlights
+### Stage 10 / 10.1 / 10.2 Highlights
 - Dual HTTP (`:3000`) and HTTPS (`:8443`, `tls.VersionTLS12` minimum) listeners via `StartServers`, failing fast on missing/invalid certificates.
 - Host-allowlisted `TLSRedirectMiddleware` (`TLS_ALLOWED_HOSTS`, `X-Forwarded-Host` ignored, `Path`/`RawPath` normalized without double-escaping, `GET /api/status/ping` exempt).
-- Unified bounded `ServerRunner.Shutdown(10s)` + `App.CloseWithContext` (`sync.Once` + `closeDone`, `srv.Close()` force-close on timeout, analytics flush, worker/monitor stop, DB/Redis/cache/transport cleanup).
+- Unified bounded `ServerRunner.Shutdown(10s)` + `App.CloseWithContext` (`sync.Once` background `runShutdown` + `closeDone`, prompt return for short-deadline callers, `StopWithContext` on `AnalyticsWorker`, `HealthMonitor`, and `AnomalyDetector`, `srv.Close()` force-close on timeout, analytics flush, DB/Redis/cache/transport cleanup).
+- Stage 10.1 hardening: WAF body restoration on read errors (`400`), single-pass proxy trailers on `io.Copy` success, JWT `nowSec >= exp`, `TrustedProxyChecker` `*` left-to-right XFF scan, and direct dependencies tidied in `go.mod`.
 - Multi-stage non-root `Dockerfile.adc` (`golang:1.27-alpine` → `alpine:3.20`, `UID 10001`) and `docker-compose.go.yml`.
 
 ### Stage 9 Highlights
@@ -194,4 +198,4 @@
 ---
 
 ## Migration Status
-- **All Stages (0–10) Complete.** See [README.md](../README.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md), and [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md) for current operational documentation.
+- **All Stages (0–10), Stage 10.1–10.2 Hardening, and Final Documentation Audit Complete.** See [README.md](../README.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md), and [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md) for current operational documentation.
