@@ -1,84 +1,94 @@
-# SentinelADC System Architecture
+# SentinelADC Architecture (Go)
 
-This document details the architectural design and structural layers of SentinelADC, explaining how requests flow through the application and how internal systems collaborate to manage traffic.
+This document describes the architecture of the Go implementation of **SentinelADC** (`cmd/sentinel` and `internal/*`), including initialization, request lifecycle, subsystem interactions, and graceful shutdown.
 
-## Architectural Layers
+---
 
-SentinelADC is structured as a pipeline of modular layers with dual HTTP (`:3000`) and HTTPS (`:8443`) listeners sharing a unified Express application context. Each layer executes sequentially, operating on the request-response lifecycle before handing control over to downstream modules.
+## 1. Application Initialization & Dependency Wiring
 
-```
-       [ Client Request (HTTP :3000 / HTTPS :8443) ]
-                           |
-                           v
-   +───────────────────────────────────────────────+
-   |  1. TLS Termination & 301 Redirection         |  - Decrypts HTTPS (:8443)
-   +───────────────────────────────────────────────+  - 301 redirect if TLS_REDIRECT=true
-                           |
-                           v
-   +───────────────────────────────────────────────+
-   |  2. Trace & Correlation Context               |  - Generates trace UUIDv4
-   +───────────────────────────────────────────────+  - Node AsyncLocalStorage context
-                           |
-                           v
-   +───────────────────────────────────────────────+
-   |  3. L3/L4 Network Firewall                    |  - Set-based IP blocklist lookup
-   +───────────────────────────────────────────────+  - User-Agent scanner filter
-                           |
-                           v
-   +───────────────────────────────────────────────+
-   |  4. Token Bucket & EWMA Anomaly Detector      |  - Atomic Redis Lua Token Bucket
-   +───────────────────────────────────────────────+  - EWMA Z-Score spike detection
-                           |                          - Soft auto-enforcement penalty
-                           v
-   +───────────────────────────────────────────────+
-   |  5. Web Application Firewall (WAF)            |  - SQLi & XSS regex screening
-   +───────────────────────────────────────────────+  - Evaluated before cache lookup
-                           |
-                           v
-   +───────────────────────────────────────────────+
-   |  6. Response Caching Layer                    |  - Redis / RAM storage lookup
-   +───────────────────────────────────────────────+  - Stream monkey-patching
-                           | (Cache Miss)
-                           v
-   +───────────────────────────────────────────────+
-   |  7. L7 Load Balancer & Circuit Breaker        |  - RR, WRR, Least Conn, IP Hash, Consistent Hash
-   +───────────────────────────────────────────────+  - CLOSED / OPEN / HALF_OPEN states
-                           |                          - Maintenance Connection Draining
-                           v
-   +───────────────────────────────────────────────+
-   |  8. Upstream Proxy & Idempotent Retry         |  - Persistent http.Agent Keep-Alive
-   +───────────────────────────────────────────────+  - GET/HEAD retries with backoff & jitter
-                           |
-                           v
-                 [ Upstream Backend Pool ]
+`NewApp(cfg, logger)` in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go) constructs all subsystems in dependency order:
+
+1. **Backend Pool & Draining**: `backend.NewPoolFromURLs(cfg.Backends)` creates `backend-1..N` with staggered initial weights (`3, 2, 1...` matching Node.js) and attaches `backend.NewDrainManager(pool)`.
+2. **Routing Engine**: `routing.NewEngine(pool, AlgorithmRoundRobin, nil)` initializes the 5 load-balancing strategies and atomic consistent-hash ring cache.
+3. **Health & Resilience**: `health.NewStore` (20-sample sliding window), `health.NewMonitor` (active `/health` prober), and `resilience.NewManager` (per-backend circuit breakers).
+4. **Security Pipeline**: `security.NewAuditLogger` (100-event ring), `security.NewIPBlocklist`, `security.NewHeaderValidator`, `security.NewWAF`, `security.NewJWTService` (HS256), and `security.NewSecurityHandler`.
+5. **Rate Limiting & Anomaly Detection**: `ratelimit.NewDistributedLimiter` (Redis Lua + 32-shard memory fallback) and `anomaly.NewDetector` (10s window / 5s eval ticker, started immediately).
+6. **Response Cache**: `cache.NewDistributedStore` (Redis hash + bounded LRU memory fallback).
+7. **Analytics & Metrics**: `analytics.NewStore` (MongoDB + bounded memory fallback), `analytics.NewCollector` (bounded async channel + batch writer), `analytics.NewWorker` (10s 1-minute rollup ticker), `metrics.NewStore` (60s/100-sample scoring), and `metrics.NewExporter` (dedicated `prometheus.NewRegistry()`).
+8. **Reverse Proxy**: `proxy.NewTransportPool` + `proxy.NewHandler` wired with `resilienceManager` and `SetTransactionObserver` (feeding `metrics.Store` and `metrics.Exporter` only on actual upstream transactions).
+
+---
+
+## 2. HTTP & HTTPS Server Startup
+
+`StartServers(cfg, app, logger)` manages listeners:
+
+- When `cfg.TLS.Enabled` is `true`, `tls.LoadX509KeyPair(cfg.TLS.CertPath, cfg.TLS.KeyPath)` is called **before** binding any TCP port. Missing or invalid certificates abort startup immediately.
+- `tls.Config` enforces `MinVersion: tls.VersionTLS12` (supporting TLS 1.2 and TLS 1.3).
+- The HTTP listener binds `:<PORT>`; if `TLS_ENABLED=true` and `TLS_REDIRECT=true`, it wraps `app.Router` with `TLSRedirectMiddleware(cfg.TLS)`.
+- The HTTPS listener binds `:<TLS_PORT>` via `tls.NewListener` (cleaning up the HTTP listener if HTTPS binding fails).
+- `app.HealthMonitor.Start()` starts after listeners are bound.
+
+---
+
+## 3. Request Lifecycle & Middleware Order
+
+Every incoming request traverses the exact middleware chain assembled in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go):
+
+```mermaid
+flowchart TD
+  IN["Incoming HTTP / HTTPS"] --> REDIR["TLSRedirectMiddleware (HTTP only, if TLS_REDIRECT=true)"]
+  REDIR --> PANIC["PanicRecoveryMiddleware"]
+  PANIC --> TIMER["ResponseTimerMiddleware (X-Response-Time)"]
+  TIMER --> CIP["ClientIPMiddleware (TrustedProxyChecker)"]
+  CIP --> RID["RequestIDMiddleware (X-Request-ID / X-Correlation-ID)"]
+  RID --> LOG["RequestLoggerMiddleware (slog)"]
+  LOG --> MET["MetricsExporter.Middleware (HTTP counters/histogram)"]
+  MET --> ANCOL["AnalyticsCollector.Middleware (non-blocking enqueue)"]
+  ANCOL --> BLK["IPBlocklist.Middleware"]
+  BLK --> HDR["HeaderValidator.Middleware"]
+  HDR --> RL["RateLimiter.Middleware"]
+  RL --> ANOM["AnomalyDetector.Middleware"]
+  ANOM --> WAF["WAF.Middleware"]
+  WAF --> DISP{"gatewayHandler"}
+  DISP -->|"GET /metrics"| PROM["Prometheus /metrics"]
+  DISP -->|"/api or /api/*"| APIMUX{"isProtectedEndpoint?"}
+  APIMUX -->|"Yes"| AUTH["JWT Auth + RequireRole('admin')"] --> API["apiMux"]
+  APIMUX -->|"No"| API
+  DISP -->|"All other paths"| CACHE["cache.Middleware (Singleflight + Store)"]
+  CACHE -->|"HIT"| RESP["Write Cached Response (no backend acquired)"]
+  CACHE -->|"MISS / BYPASS"| PROXY["proxy.Handler -> routing.Engine -> TransportPool -> Backend"]
 ```
 
 ---
 
-## 1. Request Lifecycle Routing
+## 4. Core Architectural Guarantees
 
-### TLS Termination & Tracing Context
-Client connections arrive via plain HTTP (`:3000`) or native HTTPS (`:8443`). When `TLS_REDIRECT=true`, unencrypted HTTP traffic is upgraded via status 301. On entry, a correlation ID (`req.correlationId`) is assigned and wrapped in Node's `AsyncLocalStorage` context so all logger outputs carry trace contexts automatically.
-
-### Firewall, Token Bucket Rate Limiting & Statistical Anomaly Detection
-Requests pass through an $O(1)$ Set-based IP blocklist check. Rate limiting uses an **atomic Redis Lua Script Token Bucket** ($R = \text{capacity} / \text{windowMs}$) with continuous token refilling, burst tolerance, and in-memory fallback. The Statistical Anomaly Detector tracks per-IP request rates using an Exponentially Weighted Moving Average (EWMA, $\alpha=0.3$) and online Welford variance calculations. If $z \ge 3.0$ and volume $\ge 15 \text{ req/min}$, an anomaly is flagged. Under auto-enforcement, the IP's bucket capacity is temporarily tightened (10 req/min for 5 minutes).
-
-### Web Application Firewall (WAF) & Caching
-Positioned *before* cache lookups to prevent WAF bypass attacks on cached routes, the WAF parses paths, query strings, and POST bodies for SQLi and XSS regex threat signatures. Valid GET requests then query Redis/RAM cache storage; cache hits return immediately with `x-cache: HIT`.
-
-### Load Balancing, Circuit Breakers & Connection Draining
-For cache misses, the Load Balancer selects an optimal backend using pluggable strategies:
-- **Routing Algorithms**: Round Robin, Least Connections, Weighted Round Robin, IP Hash, and **Consistent Hashing** (32-bit MD5 hash ring with 40 virtual nodes per weight multiplier for minimal key re-mapping).
-- **Circuit Breakers (`CLOSED`/`OPEN`/`HALF_OPEN`)**: Excludes backends that hit 5 consecutive 5xx/connection errors. After a 15s cooldown, `HALF_OPEN` state allows a trial probe. Both live probes and active `/health` checks feed into a single state machine to restore `CLOSED` status.
-- **Connection Draining (`DRAINING`/`OFFLINE`)**: When maintenance mode is triggered via `POST /api/admin/backends/:id/drain`, new requests are routed away from the backend while active in-flight requests finish cleanly before status switches to `OFFLINE`.
-
-### Upstream Proxying & Idempotent Retry Policy
-The proxy streams requests downstream using a persistent `http.Agent` connection pool (`keepAlive: true`, `maxSockets: 1000`), avoiding TCP handshake churn. If a backend connection fails (`ECONNREFUSED` or socket timeout), an **Idempotent Retry Policy** automatically re-routes `GET`, `HEAD`, and `OPTIONS` requests up to 2 times (3 total attempts) across alternate healthy backends, applying exponential backoff with full jitter ($\text{delay} = \text{random}(0, \min(500\text{ms}, 50\text{ms} \times 2^{\text{attempt}}))$) while excluding previously failed nodes. Non-idempotent methods (`POST`, `PUT`, `DELETE`) fail fast with HTTP 502 to prevent double-writes on origin databases.
+- **Independent Backend State Dimensions**: `AdminState` (admin APIs), `DrainState` (`DrainManager`), `HealthState` (`HealthStore`), and `CircuitState` (`resilience.Manager`) are owned independently under per-backend `RWMutex` + atomic `activeConnections`, avoiding global locks during routing or network I/O.
+- **Trusted Proxy Policy**: `ClientIPMiddleware` and `proxy.Handler` use `observability.TrustedProxyChecker` (defaulting to loopback `127.0.0.1/32`, `::1/128`), stripping spoofed `X-Forwarded-*` headers from untrusted peers.
+- **HTTP vs. Backend Instrumentation Separation**: `MetricsExporter.Middleware()` counts every HTTP request once; `proxy.Handler`'s `TransactionObserverFunc` records backend metrics only when an upstream transaction occurs (cache hits never increment backend counters).
+- **Non-Blocking Telemetry**: `AnalyticsCollector.Enqueue` uses a non-blocking `select` on a bounded channel (`4,096` default), incrementing `Dropped()` when saturated rather than blocking proxy traffic.
 
 ---
 
-## 2. Dynamic Database Fallbacks
+## 5. Graceful Shutdown & Resource Ownership
 
-SentinelADC features dynamic fail-open database fallback capabilities:
-- **Redis Offline**: Switches caching and rate limiting engines to localized memory `Map` namespaces running in-memory Token Bucket calculations.
-- **MongoDB Offline**: Switches analytics logs to an in-memory transactional log buffer with custom JavaScript grouping logic.
+`ServerRunner.Shutdown(10s)` and `App.CloseWithContext(overallCtx)` enforce a single shared shutdown budget:
+
+```mermaid
+flowchart TD
+  SIG["SIGINT / SIGTERM"] --> SRV["1. HTTP & HTTPS Server.Shutdown(overallCtx) in parallel"]
+  SRV -->|"Timeout"| FORCE["Force srv.Close() & join errors"]
+  SRV -->|"Drained"| ACOL["2. AnalyticsCollector.Stop(remaining) — stop enqueue & flush batch"]
+  FORCE --> ACOL
+  ACOL --> AWRK["3. AnalyticsWorker.Stop() — finish active 1m rollup"]
+  AWRK --> HMON["4. HealthMonitor.Stop() — cancel probes, wg.Wait(), CloseIdleConnections()"]
+  HMON --> ADET["5. AnomalyDetector.Stop() — stop EWMA evaluation loop"]
+  ADET --> DB["6. Close AnalyticsStore (MongoDB), RateLimiter (Redis), CacheStore (Redis)"]
+  DB --> TP["7. TransportPool.Close() — CloseIdleConnections()"]
+```
+
+- `App.Close()` / `App.CloseWithContext()` are guarded by `sync.Once` and block concurrent callers on `<-a.closeDone` until shutdown actually finishes.
+- `AnalyticsCollector` remains open while `http.Server.Shutdown` drains in-flight requests, ensuring completing requests can still enqueue analytics events before the collector flushes.
+
+For detailed behavior of each subsystem, see [SUBSYSTEMS.md](SUBSYSTEMS.md) and [FLOW_DIAGRAMS.md](FLOW_DIAGRAMS.md).

@@ -1,240 +1,96 @@
-# SentinelADC Gateway API Specification
+# SentinelADC API Reference (Go)
 
-This document details the HTTP endpoints exposed by the SentinelADC Gateway, including requests, responses, status codes, and authorization requirements.
+All routes below are verified against the Go HTTP router in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go) and the subsystem handlers under `internal/*`.
 
----
-
-## Gateway Access & Health Status
-
-### GET /api/status
-Retrieves overall system status, active load balancer settings, and individual pool member health statistics.
-
-* **Authorization**: None
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "gateway": {
-    "name": "SentinelADC",
-    "version": "1.0.0",
-    "status": "operational",
-    "timestamp": "2026-07-21T08:00:00.000Z"
-  },
-  "loadBalancing": {
-    "algorithm": "consistent-hash"
-  },
-  "backends": {
-    "total": 3,
-    "healthy": 3,
-    "unhealthy": 0,
-    "pool": [
-      {
-        "id": "backend-1",
-        "url": "http://127.0.0.1:4001",
-        "status": "healthy",
-        "healthy": true,
-        "weight": 3,
-        "activeConnections": 0
-      }
-    ]
-  }
-}
-```
+**Authorization Model**:
+- Protected endpoints (`isProtectedEndpoint` in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go)) require `Authorization: Bearer <JWT>` signed with HS256 **and** `role: "admin"`.
+- Unauthenticated requests receive `401 Unauthorized`; non-admin roles (e.g., `viewer`) receive `403 Forbidden`.
+- Unmatched paths under `/api/*` return `404 Not Found` locally and are never proxied upstream.
 
 ---
 
-## Authentication
+## 1. Public & Health Endpoints
 
-### POST /api/security/login
-Validates admin credentials and issues a signed JWT token used for protected routes.
-
-* **Authorization**: None
-* **Request Body**:
-```json
-{
-  "username": "admin",
-  "password": "sentinel"
-}
-```
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
+| Method | Path | Auth | Purpose & Response |
+|---|---|---|---|
+| `GET` | `/api/status/ping` | None | Liveness check (`200`: `{"status":"ok","timestamp":"..."}`). Exempt from rate limiting and HTTP→HTTPS redirect. |
+| `POST` | `/api/security/login` | None | Authenticates configured `ADMIN_USERNAME` / `ADMIN_PASSWORD` (`200`: `{"token":"...","expiresIn":...,"user":{...}}`; `401` on invalid credentials). |
+| `GET` | `/api/health` | None | Overall gateway health (`green`/`yellow`/`red`) and backend summary (`200` or `503` when red/empty). |
+| `GET` | `/api/health/backends` | None | Per-backend health snapshots and sliding-window stats (`200`). |
+| `GET` | `/api/health/backends/{id}` | None | Single backend health detail (`200` or `404`). |
+| `GET` | `/api/health/{id}` | None | Alias for `GET /api/health/backends/{id}` (`200` or `404`). |
 
 ---
 
-## Administration Configuration (Requires Bearer JWT)
+## 2. Metrics Endpoints (Unauthenticated)
 
-### PUT /api/admin/algorithm
-Updates the active L7 load balancing routing algorithm.
-
-* **Authorization**: Bearer JWT
-* **Supported Algorithms**: `round-robin`, `weighted-round-robin`, `least-connections`, `ip-hash`, `consistent-hash`
-* **Request Body**:
-```json
-{
-  "algorithm": "consistent-hash"
-}
-```
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "message": "Load balancing algorithm successfully switched to consistent-hash",
-  "currentAlgorithm": "consistent-hash"
-}
-```
-
-### POST /api/admin/backends/:id/drain
-Initiates zero-downtime maintenance connection draining for a backend.
-
-* **Authorization**: Bearer JWT
-* **Request Body** (Optional):
-```json
-{
-  "timeoutSec": 30
-}
-```
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "message": "Connection drain initiated for backend-1. Waiting for 3 active connections to finish (timeout: 30s)",
-  "backend": {
-    "id": "backend-1",
-    "url": "http://127.0.0.1:4001",
-    "status": "draining",
-    "healthy": false,
-    "activeConnections": 3
-  }
-}
-```
-
-### POST /api/admin/backends/:id/undrain
-Cancels connection drain and restores backend status to `healthy`.
-
-* **Authorization**: Bearer JWT
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "message": "Backend backend-1 undrained successfully and restored to HEALTHY status in load balancer pool",
-  "backend": {
-    "id": "backend-1",
-    "status": "healthy",
-    "healthy": true
-  }
-}
-```
+| Method | Path | Auth | Purpose & Response |
+|---|---|---|---|
+| `GET` | `/metrics` | None | Prometheus text exposition (`prometheus/client_golang`, rate-limit exempt). |
+| `GET` | `/api/metrics` | None | Sliding-window performance metrics and `0–100` scores for all backends (`200`: `{"metrics":[...],"timestamp":"..."}`). |
+| `GET` | `/api/metrics/{id}` | None | Sliding-window metrics and score for a single backend (`200` or `404`). |
 
 ---
 
-## Security & Rate Limiting
+## 3. Administrative Routing & Backend Endpoints (Admin JWT)
 
-### Token Bucket Rate Limiter Headers (All Proxied & Gateway Requests)
-Every request returns standard Token Bucket capacity and refill status headers:
-- `X-RateLimit-Limit`: Maximum bucket token capacity (e.g. `100`).
-- `X-RateLimit-Remaining`: Floor of currently available tokens in the client bucket.
-- `X-RateLimit-Reset`: ISO timestamp when the bucket will be fully refilled.
-- `Retry-After`: Returned on HTTP 429 status indicating seconds until enough tokens refill for a retry attempt.
-
-* **Throttled Response (HTTP 429)**:
-```json
-{
-  "error": {
-    "message": "Too Many Requests — Rate limit bucket exhausted. Please try again later.",
-    "statusCode": 429,
-    "limit": 100,
-    "remaining": 0,
-    "retryAfter": "5s"
-  },
-  "timestamp": "2026-09-02T12:00:00.000Z"
-}
-```
+| Method | Path | Auth | Request / Response |
+|---|---|---|---|
+| `GET` | `/api/admin/algorithm` | Admin JWT | Returns current load-balancing algorithm (`200`). |
+| `PUT` | `/api/admin/algorithm` | Admin JWT | Body: `{"algorithm":"round-robin\|weighted-round-robin\|least-connections\|ip-hash\|consistent-hash"}` (`200` or `400`). |
+| `GET` | `/api/admin/backends` | Admin JWT | Lists all backend snapshots (`200`). |
+| `PUT` | `/api/admin/backends/{id}/weight` | Admin JWT | Body: `{"weight": <int >= 0>}`. Updates backend weight (`200`, `400`, or `404`). |
+| `POST` | `/api/admin/backends/{id}/drain` | Admin JWT | Optional body: `{"timeoutSec": <int>}`. Transitions backend to `draining` (`200` or `404`). |
+| `POST` | `/api/admin/backends/{id}/undrain` | Admin JWT | Cancels active drain and restores routing eligibility (`200` or `404`). |
+| `POST` | `/api/health/backends/{id}/override` | Admin JWT | Body: `{"state":"healthy\|degraded\|unhealthy"}` (or `healthy` bool). Overrides `HealthState` (`200`, `400`, or `404`). |
+| `POST` | `/api/health/{id}/override` | Admin JWT | Alias for `POST /api/health/backends/{id}/override`. |
 
 ---
 
-## Statistical Anomaly Detection (Requires Bearer JWT)
+## 4. Resilience / Circuit Breaker Endpoints (Admin JWT)
 
-### GET /api/security/anomalies
-Retrieves recent flagged traffic anomalies, IP EWMA baselines, and configuration state.
-
-* **Authorization**: Bearer JWT
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "config": {
-    "enabled": true,
-    "zThreshold": 3.0,
-    "autoEnforce": false,
-    "penaltyMaxRequests": 10,
-    "penaltyWindowMs": 300000
-  },
-  "anomalies": [
-    {
-      "id": "anomaly-1784601498-abc",
-      "ip": "192.168.1.100",
-      "currentRate": 300,
-      "ewma": 12.5,
-      "stddev": 3.2,
-      "zScore": 89.84,
-      "threshold": 3.0,
-      "timestamp": "2026-07-21T08:05:00.000Z",
-      "enforced": false
-    }
-  ],
-  "baselines": [
-    {
-      "ip": "192.168.1.100",
-      "ewma": 12.5,
-      "stddev": 3.2,
-      "totalRequests": 350,
-      "totalAnomalies": 1,
-      "lastZScore": 89.84,
-      "lastFlagged": "2026-07-21T08:05:00.000Z"
-    }
-  ]
-}
-```
+| Method | Path | Auth | Request / Response |
+|---|---|---|---|
+| `GET` | `/api/resilience` | Admin JWT | Returns all per-backend circuit breaker states (`200`). |
+| `GET` | `/api/resilience/circuit-breakers` | Admin JWT | Alias for `GET /api/resilience` (`200`). |
+| `GET` | `/api/resilience/circuit-breakers/{id}` | Admin JWT | Single backend circuit breaker state (`200` or `404`). |
+| `POST` | `/api/resilience/circuit-breakers/reset` | Admin JWT | Body: `{"backendId":"<id>"}`. Resets breaker to `CLOSED` (`200`, `400`, or `404`). |
+| `POST` | `/api/resilience/circuit-breakers/reset-all` | Admin JWT | Resets all circuit breakers to `CLOSED` (`200`). |
 
 ---
 
-## Circuit Breakers & Upstream Retries
+## 5. Security, Rate Limit & Anomaly Endpoints (Admin JWT)
 
-### GET /api/resilience/circuit-breakers
-Retrieves the status of all upstream backend circuit breakers.
+| Method | Path | Auth | Request / Response |
+|---|---|---|---|
+| `GET` | `/api/security/events` | Admin JWT | Returns recent security events from bounded audit ring (`200`). |
+| `DELETE` | `/api/security/events` | Admin JWT | Clears the security audit ring (`200`). |
+| `GET` | `/api/security/stats` | Admin JWT | Returns security subsystem status and audit counts (`200`). |
+| `GET` | `/api/security/blocklist` | Admin JWT | Lists blocked IPs/CIDRs with expiration (`200`). |
+| `POST` | `/api/security/blocklist` | Admin JWT | Body: `{"ip":"<ip-or-cidr>","reason":"...","ttlSeconds":<int>}`. Blocks IP/CIDR (`200` or `400`). |
+| `DELETE` | `/api/security/blocklist/{ip...}` | Admin JWT | Unblocks an IP or CIDR (`200` or `404`). |
+| `GET` | `/api/security/ratelimit` | Admin JWT | Returns rate-limiter mode (`redis` / `memory-fallback`), config, and tracked IP count (`200`). |
+| `DELETE` | `/api/security/ratelimit/penalties/{ip...}` | Admin JWT | Removes active rate-limit penalty for an IP (`200` or `404`). |
+| `GET` | `/api/security/anomalies` | Admin JWT | Returns anomaly detector config, flagged anomalies, and EWMA baselines (`200`). |
+| `POST` | `/api/security/anomalies/config` | Admin JWT | Body: `{"autoEnforce":<bool>,"zThreshold":<float>}`. Updates anomaly config (`200` or `400`). |
+| `DELETE` | `/api/security/anomalies` | Admin JWT | Clears recorded anomaly events (`200`). |
 
-* **Authorization**: Bearer JWT
-* **Sample Response (HTTP 200)**:
-```json
-{
-  "enabled": true,
-  "failureThreshold": 5,
-  "cooldownMs": 15000,
-  "circuitBreakers": [
-    {
-      "backendId": "backend-1",
-      "url": "http://127.0.0.1:4001",
-      "state": "CLOSED",
-      "consecutiveFailures": 0,
-      "lastStateChange": "2026-07-21T08:00:00.000Z",
-      "cooldownRemainingMs": 0,
-      "lastError": null,
-      "healthyInPool": true
-    }
-  ]
-}
-```
+---
 
-### Idempotent Retry Policy & Error Response (HTTP 502)
-When an upstream backend connection drops, idempotent requests (`GET`, `HEAD`, `OPTIONS`) automatically retry on alternate healthy backends up to 3 total attempts with exponential backoff & full jitter. Non-idempotent methods (`POST`) or exhausted retries return:
+## 6. Cache Management Endpoints (Admin JWT)
 
-```json
-{
-  "error": {
-    "message": "Non-idempotent request [POST] failed (retries disabled to prevent double-writes)",
-    "statusCode": 502,
-    "backend": "backend-1",
-    "attempts": 1
-  },
-  "timestamp": "2026-09-02T12:00:00.000Z"
-}
-```
+| Method | Path | Auth | Request / Response |
+|---|---|---|---|
+| `GET` | `/api/cache/stats` | Admin JWT | Returns cache hits, misses, bypasses, evictions, errors, hit ratio, mode, and latency averages (`200`). |
+| `DELETE` | `/api/cache` | Admin JWT | Flushes all cache keys (`200` or `503` if cache disabled). |
+| `DELETE` | `/api/cache/invalidate?pattern=<glob>` | Admin JWT | Invalidates matching keys and all their `Vary` variants (`200`, `400` if `pattern` missing, `503` if disabled). |
+
+---
+
+## 7. Analytics Endpoints (Admin JWT)
+
+| Method | Path | Auth | Purpose & Response |
+|---|---|---|---|
+| `GET` | `/api/analytics/realtime` | Admin JWT | 5-minute realtime summary (`throughputRps`, `averageLatencyMs`, `successRate`, `cacheHitRatio`, `totalRequests`), including the current minute (`200`). |
+| `GET` | `/api/analytics/historical` | Admin JWT | Last 60 minutes of 1-minute `analytics_aggregates` rollup buckets (`isComplete` indicates whether the minute has closed) (`200`). |
+| `GET` | `/api/analytics/backends` | Admin JWT | Last 30 minutes of per-backend request count, average latency, error count, and cache hit count (`200`). |

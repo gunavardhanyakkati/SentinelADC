@@ -36,6 +36,11 @@ benchmarks/results/
 # Coverage
 coverage/
 
+# Go Build & Cache
+bin/
+.gocache/
+*.exe
+
 # Certificates
 certs/*.key
 certs/*.crt

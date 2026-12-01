@@ -1,0 +1,32 @@
+# ─── SentinelADC (Go) Multi-Stage Production Dockerfile ───────────────────────
+FROM golang:1.27-alpine AS builder
+WORKDIR /src
+
+# Download dependencies first for layer caching
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy Go source only (no .env, certs, or secrets baked into image)
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/sentinel ./cmd/sentinel
+
+# ─── Minimal Non-Root Runtime Image ──────────────────────────────────────────
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates wget \
+  && addgroup -S sentinel \
+  && adduser -S -u 10001 -G sentinel sentinel
+
+WORKDIR /app
+COPY --from=builder /out/sentinel /usr/local/bin/sentinel
+
+USER sentinel
+
+EXPOSE 3000 8443
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/api/status/ping || exit 1
+
+# Exec form ensures PID 1 receives SIGTERM/SIGINT directly
+ENTRYPOINT ["/usr/local/bin/sentinel"]

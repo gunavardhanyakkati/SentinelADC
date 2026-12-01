@@ -1,0 +1,139 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# SentinelADC (Go) — Docker Compose Stack
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.adc
+    container_name: sentinel-go-gateway
+    ports:
+      - "3000:3000"
+      - "8443:8443"
+    environment:
+      - PORT=3000
+      - NODE_ENV=development
+      - LOG_LEVEL=info
+      - LOG_FORMAT=json
+      - BACKENDS=http://backend-1:4001,http://backend-2:4001,http://backend-3:4001
+      - LB_ALGORITHM=round-robin
+      - HEALTH_CHECK_INTERVAL=5000
+      - HEALTH_CHECK_PATH=/health
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - MONGO_URI=mongodb://mongo:27017/sentinel-adc
+      - TLS_ENABLED=false
+      - TLS_PORT=8443
+      - TLS_CERT_PATH=/app/certs/server.crt
+      - TLS_KEY_PATH=/app/certs/server.key
+      - TLS_REDIRECT=false
+      - TLS_ALLOWED_HOSTS=localhost,127.0.0.1
+    volumes:
+      - ./certs:/app/certs:ro
+    depends_on:
+      backend-1:
+        condition: service_healthy
+      backend-2:
+        condition: service_healthy
+      backend-3:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  backend-1:
+    build:
+      context: ./backends
+      dockerfile: Dockerfile
+    container_name: sentinel-go-backend-1
+    environment:
+      - PORT=4001
+      - SERVER_NAME=backend-1
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4001/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  backend-2:
+    build:
+      context: ./backends
+      dockerfile: Dockerfile
+    container_name: sentinel-go-backend-2
+    environment:
+      - PORT=4001
+      - SERVER_NAME=backend-2
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4001/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  backend-3:
+    build:
+      context: ./backends
+      dockerfile: Dockerfile
+    container_name: sentinel-go-backend-3
+    environment:
+      - PORT=4001
+      - SERVER_NAME=backend-3
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4001/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: sentinel-go-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-go-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    container_name: sentinel-go-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-go-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentinel-network
+    restart: unless-stopped
+
+volumes:
+  redis-go-data:
+  mongo-go-data:
+
+networks:
+  sentinel-network:
+    driver: bridge

@@ -1,68 +1,54 @@
-# SentinelADC vs. NGINX Comparative Performance & Architecture Analysis
+# SentinelADC Benchmarks & Methodology
 
-This document provides a quantitative benchmark comparison and architectural deep-dive evaluating **SentinelADC (Node.js/V8 Layer-7 ADC)** against **NGINX (C/epoll Reverse Proxy)** under identical 30-second load conditions (100 concurrent streams across 3 upstream backends).
+This document summarizes the **Go** benchmarks implemented in the repository and distinguishes them from the **legacy Node.js** baselines.
 
----
-
-## 1. Quantitative Performance Comparison Table
-
-| Metric / Capability | SentinelADC (Node.js v22.19.0) | NGINX (v1.25 Alpine) | Architecture Rationale & Trade-offs |
-|---|---|---|---|
-| **Raw Passthrough Throughput (RPS)** | **707 req/sec** | **~6,500 – 8,200 req/sec** | NGINX operates native C compiled loops with epoll eventing; SentinelADC runs V8 JS event loop. |
-| **Cached Hit Throughput (GET)** | **1,213 req/sec** | **~10,000+ req/sec** | In-memory GET caching delivers 1,200+ RPS with sub-millisecond route resolution. |
-| **p50 Median Latency** | **144.00 ms** (Cached: **56ms**) | **12.10 ms** | NGINX uses zero-copy memory buffers and non-allocating socket pools. |
-| **p99 Tail Latency** | **786.00 ms** (Cached: **400ms**) | **45.00 ms** | V8 Garbage Collection (GC) scavenges introduce periodic microtask latency pauses. |
-| **Memory Footprint (RSS)** | **~80 MB** | **~12 MB** | V8 heap baseline vs NGINX fixed slab memory pools. |
-| **Dynamic L7 WAF Inspection** | **YES** (Regex + AST) | **Limited** (ModSecurity C module) | SentinelADC allows runtime JS security rules without C module compilation. |
-| **Atomic Token Bucket Rate Limiting** | **YES** (Redis Lua + Memory) | **YES** (`limit_req` leaky bucket) | SentinelADC executes atomic Lua scripts in Redis to prevent TOCTOU races. |
-| **Statistical Anomaly Detection** | **YES** (EWMA + Z-Score) | **NO** (Static rate limits only) | SentinelADC dynamically baselines client IP rates and auto-tightens rate limits. |
-| **Idempotent Retry Policy** | **YES** (GET/HEAD with Backoff + Jitter)| **YES** (`proxy_next_upstream`) | Retries GET/HEAD requests with exponential backoff & full jitter, avoiding POST double-writes. |
-| **Upstream Circuit Breaker** | **YES** (CLOSED/OPEN/HALF_OPEN) | **Limited** (`max_fails` / `fail_timeout`) | SentinelADC provides dual-path recovery probes and real-time state machine APIs. |
-
-> **Methodology Note:** SentinelADC metrics are measured live via `npm run benchmark` (`autocannon` 30s run with 100 concurrent streams across 3 mock backends). The NGINX figures in this table represent directional theoretical baselines derived from published NGINX single-worker benchmarks under similar topology parameters, included to evaluate architectural trade-offs between C/epoll memory models and single-threaded V8 event-loop runtimes rather than a side-by-side controlled test.
+> **Important**: No controlled side-by-side `autocannon` load test comparing the Go binary and Node.js server under identical live conditions has been executed in this repository yet. Therefore, no direct Go-vs-Node throughput multiplier is claimed here.
 
 ---
 
-## 2. Detailed Benchmark Suite Results (30-Second Autocannon @ 100 Connections)
+## 1. Go End-to-End Parity Benchmarks (`cmd/sentinel/benchmark_parity_test.go`)
 
-| Metric | Raw HTTP Passthrough | Cached Proxy Hit (GET) | WAF Attack Screening | HTTPS TLS Termination |
-|---|---|---|---|---|
-| **Throughput (RPS)** | **707 req/sec** | **1,213 req/sec** | **603 req/sec** | **510 req/sec** |
-| **Average Latency** | **143.13 ms** | **81.86 ms** | **165.40 ms** | **196.52 ms** |
-| **p50 Median Latency** | **144.00 ms** | **56.00 ms** | **162.00 ms** | **175.00 ms** |
-| **p97.5 Latency** | **343.00 ms** | **334.00 ms** | **208.00 ms** | **505.00 ms** |
-| **p99 Tail Latency** | **786.00 ms** | **400.00 ms** | **273.00 ms** | **583.00 ms** |
-| **Max Latency** | **2,100.00 ms** | **762.00 ms** | **425.00 ms** | **1,174.00 ms** |
-| **Error / Timeout Rate** | **0.00%** | **0.00%** | **0.00%** | **0.00%** |
-| **Data Transfer Rate** | **1.02 MB/s** | **1.47 MB/s** | **0.87 MB/s** | **0.74 MB/s** |
+- **Environment**: Windows `amd64`, `12th Gen Intel(R) Core(TM) i5-12500H` (`GOMAXPROCS=16`)
+- **Topology**: `httptest.Server` 3-backend cluster, `81`-byte JSON payload, `REDIS_HOST=offline`, `MONGO_URI=offline`, `RateLimit` and `Anomaly` disabled.
+- **Command**: `go test -bench=BenchmarkParity -benchmem -run=NONE ./cmd/sentinel/...`
 
----
+### Sequential Single-Request Benchmarks (`b.N` loop, 1 goroutine)
 
-## 3. Interview Defense: Why NGINX Wins Raw Throughput (Systems Deep-Dive)
+| Benchmark | Mean Latency / Op | Memory / Op | Allocs / Op | What It Measures |
+|---|---:|---:|---:|---|
+| `BenchmarkParity_DirectBackendBaseline-16` | `135.5 µs` | `5,972 B` | `70` | Direct `http.Client` → single `httptest` backend baseline |
+| `BenchmarkParity_ProxyReuse_Uncached-16` | `434.3 µs` | `60,195 B` | `272` | Full Go gateway pipeline → Round Robin → backend with keep-alive reuse |
+| `BenchmarkParity_ProxyNoReuse_Uncached-16` | `2,016.1 µs` | `91,756 B` | `414` | Full Go gateway pipeline with `DisableKeepAlives: true` (~4.64× slower than reuse) |
+| `BenchmarkParity_ProxyCacheHit-16` | `283.3 µs` | `11,883 B` | `149` | Full Go gateway pipeline returning `X-Cache: HIT` from `MemoryStore` |
 
-When asked in an interview: **"Why is NGINX ~10x faster in raw RPS, and why did you build SentinelADC in Node.js instead of C/C++?"**
+### Parallel Throughput Benchmarks (`b.RunParallel`, 16 workers)
 
-### A. Memory Allocation & V8 Garbage Collection vs C Memory Pools
-- **NGINX (C):** Allocates fixed-size slab memory pools upon startup. Requests reuse pre-allocated buffer memory without allocating dynamic objects on the heap. Zero garbage collection pauses.
-- **SentinelADC (Node.js):** Every incoming HTTP connection instantiates V8 heap objects (`IncomingMessage`, `ServerResponse`, closure contexts, `Map` lookups). Under 100 parallel connections processing 750+ RPS, V8 constantly triggers minor GC (Scavenge) cycles, introducing periodic microtask latency pauses.
+> **Note**: In Go `testing.B.RunParallel`, `ns/op` is **wall-clock time per operation amortized across 16 concurrent goroutines** (inverse aggregate throughput), **not** individual request latency or p50/p99 tail latency.
 
-### B. Event Demultiplexing: Epoll Kernel Offloading vs V8 Event Queue
-- **NGINX:** Directly invokes Linux `epoll_wait()` / `kqueue()` system calls and writes to network sockets using zero-copy OS primitives (`sendfile`, `splice`).
-- **SentinelADC:** Operates on top of `libuv` event loop. Every socket I/O operation marshals bytes between C++ `uv_buf_t` and Node.js `Buffer` objects, incurring V8 context-switch overhead.
+| Benchmark | Amortized Time / Op | Memory / Op | Allocs / Op |
+|---|---:|---:|---:|
+| `BenchmarkParity_ProxyParallel_LeastConnections-16` | `165.3 µs` | `62,996 B` | `274` |
+| `BenchmarkParity_ProxyParallel_ConsistentHash-16` | `175.3 µs` | `61,681 B` | `286` |
 
 ---
 
-## 4. Interview Defense: Where SentinelADC Provides Unique Value
+## 2. Go Subsystem Microbenchmarks
 
-Despite NGINX's raw throughput advantage, **SentinelADC provides application-level agility that traditional C proxies cannot match without complex NJS/Lua scripting**:
+Measured on the same `12th Gen Intel(R) Core(TM) i5-12500H` (`windows/amd64`):
 
-1. **Statistical EWMA Traffic Baselining:**  
-   SentinelADC computes online exponentially weighted moving averages and Z-scores per IP, detecting low-and-slow DDoS attacks that bypass static rate limiters.
-2. **Atomic Token Bucket Rate Limiting:**  
-   Calculates continuous token refills via atomic Redis Lua scripts, preventing Time-of-Check to Time-of-Use (TOCTOU) race conditions without distributed locks.
-3. **Idempotent-Only Retry Policy with Jitter:**  
-   Retries failed `GET`/`HEAD`/`OPTIONS` requests with exponential backoff & full jitter while protecting `POST` requests from double-writes.
-4. **Dynamic Circuit Breaker State Reconciliation:**  
-   Offers dual-path recovery (live `HALF_OPEN` trial probes + active `/health` checks) with REST API inspection endpoints for operator visibility.
-5. **Pluggable JavaScript Developer Experience:**  
-   Security teams can inject custom L7 inspection logic, authentication tokens (JWT), and telemetry pipelines in standard JavaScript without rebuilding C binaries.
+- **Cache (`internal/cache/benchmark_test.go`)**:
+  - `BenchmarkCacheHit-16`: `7,064 ns/op` (`2,172 B/op`, `29 allocs/op`)
+  - `BenchmarkCacheBypassPost-16`: `1,574 ns/op` (`944 B/op`, `8 allocs/op`)
+- **Metrics (`internal/metrics/benchmark_test.go`)**:
+  - `BenchmarkMetricsMiddleware-16`: `1,514 ns/op` (`995 B/op`, `10 allocs/op`)
+  - `BenchmarkPrometheusScrape-16`: `127,279 ns/op` (`75,910 B/op`, `490 allocs/op`)
+- **Proxy (`internal/proxy/benchmark_test.go`)** (Stage 4):
+  - Direct baseline `87.3 µs/op`, Proxy with reuse `208.9 µs/op`, Proxy without reuse `687.9 µs/op` (~3.29× speedup from keep-alive pooling).
+- **Routing (`internal/routing/benchmark_test.go`)** (Stage 3):
+  - Cached consistent-hash ring lookup ~`13–58 ns/op`; full selection ~`35 µs` at 100 backends and ~`455 µs` at 1,000 backends.
+
+---
+
+## 3. Legacy Node.js Baseline (Historical Reference)
+
+The legacy Node.js `autocannon` results (30s, 100 concurrent connections across 3 Node.js mock backends) are preserved in [benchmarks/results/baseline.md](file:///c:/project/SentinelADC/SentinelADC/benchmarks/results/baseline.md) and [benchmarks/run.js](file:///c:/project/SentinelADC/SentinelADC/benchmarks/run.js). Because those runs used a different harness (`autocannon` + separate OS processes) and were not re-executed alongside the Go binary in this environment, they are kept strictly as historical Node.js reference data.
