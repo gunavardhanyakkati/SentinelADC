@@ -358,62 +358,78 @@ func (a *App) Close() {
 // 2. Stop aggregation worker, health monitor, and anomaly detector
 // 3. Close MongoDB, Redis rate-limiter, and cache resources
 // 4. Close idle backend transport connections
+//
+// Shutdown is initiated at most once in a background goroutine using the initiating
+// caller's context. Each caller waits until either all cleanup completes (closeDone)
+// or its own ctx is canceled/expires. If a caller's ctx expires first, CloseWithContext
+// returns promptly while the initiated shutdown goroutine finishes remaining cleanup
+// and closes closeDone upon completion.
 func (a *App) CloseWithContext(ctx context.Context) {
 	if a.closeDone == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.closeOnce.Do(func() {
-		defer close(a.closeDone)
-
-		remaining := func(fallback time.Duration) time.Duration {
-			if dl, ok := ctx.Deadline(); ok {
-				if rem := time.Until(dl); rem > 0 {
-					if rem < fallback {
-						return rem
-					}
-					return fallback
-				}
-				return 100 * time.Millisecond
-			}
-			return fallback
-		}
-
-		if a.AnalyticsCollector != nil {
-			timeout := a.analyticsShutdown
-			if timeout <= 0 {
-				timeout = 3 * time.Second
-			}
-			a.AnalyticsCollector.Stop(remaining(timeout))
-		}
-		if a.AnalyticsWorker != nil {
-			wCtx, wCancel := context.WithTimeout(context.Background(), remaining(2*time.Second))
-			a.AnalyticsWorker.StopWithContext(wCtx)
-			wCancel()
-		}
-		if a.HealthMonitor != nil {
-			mCtx, mCancel := context.WithTimeout(context.Background(), remaining(2*time.Second))
-			a.HealthMonitor.StopWithContext(mCtx)
-			mCancel()
-		}
-		if a.AnomalyDetector != nil {
-			a.AnomalyDetector.Stop()
-		}
-		if a.AnalyticsStore != nil {
-			dbCtx, cancel := context.WithTimeout(context.Background(), remaining(2*time.Second))
-			_ = a.AnalyticsStore.Close(dbCtx)
-			cancel()
-		}
-		if a.RateLimiter != nil {
-			_ = a.RateLimiter.Close()
-		}
-		if a.CacheStore != nil {
-			_ = a.CacheStore.Close()
-		}
-		if a.TransportPool != nil {
-			_ = a.TransportPool.Close()
-		}
+		go a.runShutdown(ctx)
 	})
-	<-a.closeDone
+
+	select {
+	case <-a.closeDone:
+	case <-ctx.Done():
+	}
+}
+
+func (a *App) runShutdown(ctx context.Context) {
+	defer close(a.closeDone)
+
+	if a.AnalyticsCollector != nil {
+		timeout := a.analyticsShutdown
+		if timeout <= 0 {
+			timeout = 3 * time.Second
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				timeout = time.Millisecond
+			} else if rem < timeout {
+				timeout = rem
+			}
+		} else if ctx.Err() != nil {
+			timeout = time.Millisecond
+		}
+		a.AnalyticsCollector.Stop(timeout)
+	}
+	if a.AnalyticsWorker != nil {
+		wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+		a.AnalyticsWorker.StopWithContext(wCtx)
+		wCancel()
+	}
+	if a.HealthMonitor != nil {
+		mCtx, mCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = a.HealthMonitor.StopWithContext(mCtx)
+		mCancel()
+	}
+	if a.AnomalyDetector != nil {
+		aCtx, aCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = a.AnomalyDetector.StopWithContext(aCtx)
+		aCancel()
+	}
+	if a.AnalyticsStore != nil {
+		dbCtx, dbCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = a.AnalyticsStore.Close(dbCtx)
+		dbCancel()
+	}
+	if a.RateLimiter != nil {
+		_ = a.RateLimiter.Close()
+	}
+	if a.CacheStore != nil {
+		_ = a.CacheStore.Close()
+	}
+	if a.TransportPool != nil {
+		_ = a.TransportPool.Close()
+	}
 }
 
 // SetupRouter creates the root HTTP handler and components for backwards compatibility in tests.

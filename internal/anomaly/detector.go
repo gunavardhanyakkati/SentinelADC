@@ -1,6 +1,7 @@
 package anomaly
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -88,10 +89,12 @@ type Detector struct {
 	logger         *slog.Logger
 	clock          ClockFunc
 
-	stopCh  chan struct{}
-	started atomic.Bool
-	closed  atomic.Bool
-	wg      sync.WaitGroup
+	lifecycleMu sync.Mutex
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	started     atomic.Bool
+	closed      atomic.Bool
+	wg          sync.WaitGroup
 }
 
 // NewDetector creates a new Detector with the specified configuration.
@@ -160,6 +163,7 @@ func NewDetector(
 		logger:             logger,
 		clock:              clock,
 		stopCh:             make(chan struct{}),
+		doneCh:             make(chan struct{}),
 	}
 
 	d.enabled.Store(cfg.Enabled)
@@ -170,24 +174,54 @@ func NewDetector(
 
 // Start launches the background window evaluation goroutine.
 func (d *Detector) Start() {
-	if !d.enabled.Load() || d.closed.Load() {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if !d.enabled.Load() || d.closed.Load() || d.started.Load() {
 		return
 	}
-	if d.started.CompareAndSwap(false, true) {
-		d.wg.Add(1)
-		go d.evaluationLoop()
-	}
+	d.started.Store(true)
+	d.wg.Add(1)
+	go d.evaluationLoop()
 }
 
 // Stop cleanly terminates the background evaluation goroutine and waits for exit.
 func (d *Detector) Stop() {
+	_ = d.StopWithContext(context.Background())
+}
+
+// StopWithContext signals the background evaluation loop to stop and waits for exit
+// up to ctx's deadline. Repeated and concurrent calls are safe.
+//
+// Limitation: EvaluateWindows invokes registered listeners, audit logging, and
+// penalty callbacks outside the detector mutex. Go cannot forcibly terminate a
+// goroutine blocked inside an arbitrary callback; if a callback remains blocked
+// past ctx's deadline, StopWithContext returns ctx.Err() promptly and the detector
+// cannot be restarted or accept new background evaluation work afterward.
+func (d *Detector) StopWithContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	d.lifecycleMu.Lock()
 	if d.closed.CompareAndSwap(false, true) {
 		close(d.stopCh)
+		if !d.started.Load() {
+			close(d.doneCh)
+		}
 	}
-	d.wg.Wait()
+	done := d.doneCh
+	d.lifecycleMu.Unlock()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (d *Detector) evaluationLoop() {
+	defer close(d.doneCh)
 	defer d.wg.Done()
 	ticker := time.NewTicker(d.evalInterval)
 	defer ticker.Stop()
@@ -197,6 +231,9 @@ func (d *Detector) evaluationLoop() {
 		case <-d.stopCh:
 			return
 		case <-ticker.C:
+			if d.closed.Load() {
+				return
+			}
 			d.EvaluateWindows()
 		}
 	}

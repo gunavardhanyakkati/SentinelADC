@@ -1,13 +1,16 @@
 package anomaly
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -529,4 +532,143 @@ func TestAnomalyHandler_Endpoints(t *testing.T) {
 	if recDel.Code != http.StatusOK || len(d.GetBaselines()) != 0 {
 		t.Fatalf("expected baselines cleared on DELETE, got code=%d len=%d", recDel.Code, len(d.GetBaselines()))
 	}
+}
+
+func TestAnomalyDetector_ShutdownLifecycle(t *testing.T) {
+	t.Run("stop_before_start_and_no_restart", func(t *testing.T) {
+		cfg := config.AnomalyConfig{
+			Enabled:        true,
+			WindowDuration: 10 * time.Millisecond,
+			EvalInterval:   5 * time.Millisecond,
+		}
+		d := NewDetector(cfg, nil, nil, nil, time.Now)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := d.StopWithContext(ctx); err != nil {
+			t.Fatalf("StopWithContext before Start failed: %v", err)
+		}
+		d.Stop()
+
+		// Start after shutdown must not launch evaluation loop
+		d.Start()
+		if d.started.Load() {
+			t.Fatalf("expected detector not to start after shutdown")
+		}
+	})
+
+	t.Run("normal_repeated_and_concurrent_stop", func(t *testing.T) {
+		cfg := config.AnomalyConfig{
+			Enabled:        true,
+			WindowDuration: 10 * time.Millisecond,
+			EvalInterval:   5 * time.Millisecond,
+		}
+		d := NewDetector(cfg, nil, nil, nil, time.Now)
+		d.Start()
+		d.Start() // idempotent
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 6)
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				errs <- d.StopWithContext(ctx)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("unexpected StopWithContext error: %v", err)
+			}
+		}
+
+		// Repeated call after completion
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := d.StopWithContext(ctx); err != nil {
+			t.Fatalf("repeated StopWithContext failed: %v", err)
+		}
+
+		// Start after shutdown must be ignored
+		d.Start()
+	})
+
+	t.Run("blocked_callback_respects_deadline", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Now()
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		cfg := config.AnomalyConfig{
+			Enabled:        true,
+			ZThreshold:     1.5,
+			Alpha:          0.3,
+			WindowDuration: 10 * time.Millisecond,
+			EvalInterval:   5 * time.Millisecond,
+			MaxTrackedIPs:  100,
+		}
+		d := NewDetector(cfg, nil, nil, nil, clock)
+
+		// Establish baseline first
+		for i := 0; i < 5; i++ {
+			d.RecordRequest("10.1.1.1")
+		}
+		mu.Lock()
+		now = now.Add(20 * time.Millisecond)
+		mu.Unlock()
+		d.EvaluateWindows()
+
+		// Record spike for next window
+		for i := 0; i < 50; i++ {
+			d.RecordRequest("10.1.1.1")
+		}
+		mu.Lock()
+		now = now.Add(20 * time.Millisecond)
+		mu.Unlock()
+
+		callbackEntered := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		var enteredOnce atomic.Bool
+		d.OnAnomaly(func(ev AnomalyEvent) {
+			if enteredOnce.CompareAndSwap(false, true) {
+				close(callbackEntered)
+			}
+			<-releaseCallback
+		})
+
+		d.Start()
+		<-callbackEntered
+
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer shortCancel()
+		start := time.Now()
+		err := d.StopWithContext(shortCtx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			close(releaseCallback)
+			t.Fatalf("expected DeadlineExceeded when callback blocks, got %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			close(releaseCallback)
+			t.Fatalf("StopWithContext took too long (%v) past deadline", elapsed)
+		}
+
+		// Start after shutdown begun must not restart
+		d.Start()
+
+		// Unblock callback and confirm a subsequent StopWithContext observes completion
+		close(releaseCallback)
+		longCtx, longCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer longCancel()
+		if err := d.StopWithContext(longCtx); err != nil {
+			t.Fatalf("expected clean completion after unblocking callback, got %v", err)
+		}
+	})
 }

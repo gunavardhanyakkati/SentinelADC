@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gunavardhanyakkati/sentinel-adc/internal/anomaly"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/config"
 )
 
@@ -464,4 +465,192 @@ func TestStage10_SlowHealthProbeBoundedShutdown(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("expected CloseWithContext to bound slow health probe shutdown, took %v", elapsed)
 	}
+}
+
+type countingLogHandler struct {
+	mu    sync.Mutex
+	msgs  map[string]int
+	inner slog.Handler
+}
+
+func newCountingLogHandler() *countingLogHandler {
+	return &countingLogHandler{
+		msgs:  make(map[string]int),
+		inner: slog.NewTextHandler(io.Discard, nil),
+	}
+}
+
+func (h *countingLogHandler) Enabled(ctx context.Context, level slog.Level) bool { return true }
+func (h *countingLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.msgs[r.Message]++
+	h.mu.Unlock()
+	return h.inner.Handle(ctx, r)
+}
+func (h *countingLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
+func (h *countingLogHandler) WithGroup(name string) slog.Handler       { return h }
+func (h *countingLogHandler) Count(msg string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.msgs[msg]
+}
+
+func TestStage10_AppCloseWithContextOverallDeadlineAndConcurrency(t *testing.T) {
+	t.Run("anomaly_and_health_share_overall_deadline", func(t *testing.T) {
+		healthEntered := make(chan struct{})
+		releaseHealth := make(chan struct{})
+		var healthOnce atomic.Bool
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				if healthOnce.CompareAndSwap(false, true) {
+					close(healthEntered)
+				}
+				select {
+				case <-releaseHealth:
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+		defer close(releaseHealth)
+
+		cfg := config.DefaultConfig()
+		cfg.Backends = []string{upstream.URL}
+		cfg.Redis.Host = "offline"
+		cfg.Mongo.URI = "offline"
+		cfg.Health.Interval = 20 * time.Millisecond
+		cfg.Health.Timeout = 2 * time.Second
+		cfg.Security.Anomaly.Enabled = true
+		cfg.Security.Anomaly.ZThreshold = 1.5
+		cfg.Security.Anomaly.Alpha = 0.3
+		cfg.Security.Anomaly.WindowDuration = 10 * time.Millisecond
+		cfg.Security.Anomaly.EvalInterval = 5 * time.Millisecond
+
+		app, err := NewApp(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewApp: %v", err)
+		}
+
+		// Register blocking listener BEFORE recording traffic (NewApp already starts AnomalyDetector)
+		anomalyEntered := make(chan struct{})
+		releaseAnomaly := make(chan struct{})
+		defer close(releaseAnomaly)
+		var anomalyOnce atomic.Bool
+		app.AnomalyDetector.OnAnomaly(func(ev anomaly.AnomalyEvent) {
+			if anomalyOnce.CompareAndSwap(false, true) {
+				close(anomalyEntered)
+			}
+			<-releaseAnomaly
+		})
+
+		// Establish anomaly baseline, then trigger a spike whose listener blocks
+		for i := 0; i < 5; i++ {
+			app.AnomalyDetector.RecordRequest("10.9.9.9")
+		}
+		time.Sleep(25 * time.Millisecond)
+		app.AnomalyDetector.EvaluateWindows()
+
+		for i := 0; i < 500; i++ {
+			app.AnomalyDetector.RecordRequest("10.9.9.9")
+		}
+
+		app.HealthMonitor.Start()
+
+		<-healthEntered
+		<-anomalyEntered
+
+		// Overall 150ms deadline must bound BOTH HealthMonitor and AnomalyDetector together
+		overallCtx, overallCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer overallCancel()
+		start := time.Now()
+		app.CloseWithContext(overallCtx)
+		elapsed := time.Since(start)
+		if elapsed > 600*time.Millisecond {
+			t.Fatalf("expected overall deadline to bound all subsystems, took %v", elapsed)
+		}
+	})
+
+	t.Run("concurrent_callers_short_deadline_returns_promptly_and_cleanup_once", func(t *testing.T) {
+		logHandler := newCountingLogHandler()
+
+		cfg := config.DefaultConfig()
+		cfg.Backends = []string{"http://127.0.0.1:1"}
+		cfg.Redis.Host = "offline"
+		cfg.Mongo.URI = "offline"
+		cfg.Security.Anomaly.Enabled = true
+		cfg.Security.Anomaly.ZThreshold = 1.5
+		cfg.Security.Anomaly.Alpha = 0.3
+		cfg.Security.Anomaly.WindowDuration = 10 * time.Millisecond
+		cfg.Security.Anomaly.EvalInterval = 5 * time.Millisecond
+
+		app, err := NewApp(cfg, slog.New(logHandler))
+		if err != nil {
+			t.Fatalf("NewApp: %v", err)
+		}
+
+		anomalyEntered := make(chan struct{})
+		releaseAnomaly := make(chan struct{})
+		var anomalyOnce atomic.Bool
+		app.AnomalyDetector.OnAnomaly(func(ev anomaly.AnomalyEvent) {
+			if anomalyOnce.CompareAndSwap(false, true) {
+				close(anomalyEntered)
+			}
+			<-releaseAnomaly
+		})
+
+		for i := 0; i < 5; i++ {
+			app.AnomalyDetector.RecordRequest("10.8.8.8")
+		}
+		time.Sleep(25 * time.Millisecond)
+		app.AnomalyDetector.EvaluateWindows()
+
+		for i := 0; i < 500; i++ {
+			app.AnomalyDetector.RecordRequest("10.8.8.8")
+		}
+		<-anomalyEntered
+
+		// Long-deadline caller initiates shutdown and waits while AnomalyDetector is blocked
+		longDone := make(chan struct{})
+		go func() {
+			defer close(longDone)
+			longCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			app.CloseWithContext(longCtx)
+		}()
+
+		// Give the long-deadline caller a moment to enter runShutdown, then invoke short-deadline callers
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer shortCancel()
+		shortStart := time.Now()
+		app.CloseWithContext(shortCtx)
+		if elapsed := time.Since(shortStart); elapsed > 300*time.Millisecond {
+			close(releaseAnomaly)
+			t.Fatalf("short-deadline CloseWithContext blocked too long (%v)", elapsed)
+		}
+
+		// Additional concurrent callers must not deadlock
+		var extraWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			extraWG.Add(1)
+			go func() {
+				defer extraWG.Done()
+				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cCancel()
+				app.CloseWithContext(cCtx)
+			}()
+		}
+
+		// Unblock anomaly callback so long-deadline and extra callers finish cleanly
+		close(releaseAnomaly)
+		<-longDone
+		extraWG.Wait()
+
+		if count := logHandler.Count("Active health monitor stopped cleanly"); count != 1 {
+			t.Fatalf("expected cleanup to run exactly once, got %d health monitor stop logs", count)
+		}
+	})
 }

@@ -48,8 +48,10 @@ type Monitor struct {
 	client *http.Client
 
 	mu      sync.Mutex
-	running bool
+	started bool
+	stopped bool
 	cancel  context.CancelFunc
+	doneCh  chan struct{}
 	wg      sync.WaitGroup
 }
 
@@ -105,16 +107,19 @@ func NewMonitor(pool *backend.Pool, store *Store, cfg MonitorConfig, logger *slo
 }
 
 // Start begins periodic background health monitoring.
+// Start is idempotent and will not restart a monitor after Stop or StopWithContext has begun.
 func (m *Monitor) Start() {
 	m.mu.Lock()
-	if m.running {
+	if m.started || m.stopped {
 		m.mu.Unlock()
 		return
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
-	m.running = true
+	m.started = true
+	m.doneCh = make(chan struct{})
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	m.logger.Info("Starting active health monitor",
@@ -123,48 +128,53 @@ func (m *Monitor) Start() {
 		slog.String("path", m.cfg.Path),
 	)
 
-	m.wg.Add(1)
 	go m.runLoop(ctx)
 }
 
 // Stop terminates the background monitor loop and cancels all ongoing health-check requests.
 func (m *Monitor) Stop() {
-	m.StopWithContext(context.Background())
+	_ = m.StopWithContext(context.Background())
 }
 
 // StopWithContext terminates the background monitor loop, cancels active probes,
-// and waits for completion bounded by ctx.
-func (m *Monitor) StopWithContext(ctx context.Context) {
-	m.mu.Lock()
-	if !m.running {
-		m.mu.Unlock()
-		return
+// and waits for actual completion bounded by ctx. Concurrent callers share the same
+// completion channel; a caller whose ctx expires returns ctx.Err() promptly while
+// later or longer-lived callers continue waiting for actual monitor and probe exit.
+func (m *Monitor) StopWithContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	m.running = false
-	if m.cancel != nil {
-		m.cancel()
-	}
-	m.mu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		m.wg.Wait()
-		close(done)
-	}()
+	m.mu.Lock()
+	if !m.stopped {
+		m.stopped = true
+		if m.cancel != nil {
+			m.cancel()
+		}
+		if !m.started && m.doneCh == nil {
+			m.doneCh = make(chan struct{})
+			close(m.doneCh)
+		}
+	}
+	done := m.doneCh
+	m.mu.Unlock()
 
 	select {
 	case <-done:
-	case <-ctx.Done():
-		select {
-		case <-done:
-		case <-time.After(100 * time.Millisecond):
+		if m.client != nil {
+			m.client.CloseIdleConnections()
 		}
+		m.logger.Info("Active health monitor stopped cleanly")
+		return nil
+	case <-ctx.Done():
+		if m.client != nil {
+			m.client.CloseIdleConnections()
+		}
+		m.logger.Warn("Active health monitor shutdown deadline expired before all probes exited",
+			slog.Any("error", ctx.Err()),
+		)
+		return ctx.Err()
 	}
-
-	if m.client != nil {
-		m.client.CloseIdleConnections()
-	}
-	m.logger.Info("Active health monitor stopped cleanly")
 }
 
 // CheckAll executes a single synchronous scan across all backends in the pool.
@@ -181,15 +191,24 @@ func (m *Monitor) CheckAll(ctx context.Context) {
 	sem := make(chan struct{}, m.cfg.MaxConcurrentProbes)
 	var wg sync.WaitGroup
 
+loop:
 	for _, b := range backends {
 		if b.IsRemoved() {
 			continue
 		}
+		if ctx.Err() != nil {
+			break loop
+		}
 
 		select {
 		case <-ctx.Done():
-			return
+			break loop
 		case sem <- struct{}{}:
+		}
+
+		if ctx.Err() != nil {
+			<-sem
+			break loop
 		}
 
 		wg.Add(1)
@@ -204,6 +223,7 @@ func (m *Monitor) CheckAll(ctx context.Context) {
 }
 
 func (m *Monitor) runLoop(ctx context.Context) {
+	defer close(m.doneCh)
 	defer m.wg.Done()
 
 	// Initial scan immediately
@@ -213,10 +233,16 @@ func (m *Monitor) runLoop(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			m.CheckAll(ctx)
 		}
 	}
