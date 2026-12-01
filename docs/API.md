@@ -1,9 +1,9 @@
 # SentinelADC API Reference (Go)
 
-All routes below are verified against the Go HTTP router in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go) and the subsystem handlers under `internal/*`.
+All routes below are verified against the Go HTTP router in [main.go](../cmd/sentinel/main.go) and the subsystem handlers under `internal/*`.
 
 **Authorization Model**:
-- Protected endpoints (`isProtectedEndpoint` in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go)) require `Authorization: Bearer <JWT>` signed with HS256 **and** `role: "admin"`.
+- Protected endpoints (`isProtectedEndpoint` in [main.go](../cmd/sentinel/main.go)) require `Authorization: Bearer <JWT>` signed with HS256 **and** `role: "admin"`.
 - Unauthenticated requests receive `401 Unauthorized`; non-admin roles (e.g., `viewer`) receive `403 Forbidden`.
 - Unmatched paths under `/api/*` return `404 Not Found` locally and are never proxied upstream.
 

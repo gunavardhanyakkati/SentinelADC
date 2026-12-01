@@ -2,7 +2,7 @@
 
 This guide covers building, running, and operating the **Go** implementation of SentinelADC.
 
-> **Legacy Node.js Files**: The original Node.js deployment files ([Dockerfile](file:///c:/project/SentinelADC/SentinelADC/Dockerfile) and [docker-compose.yml](file:///c:/project/SentinelADC/SentinelADC/docker-compose.yml)) are retained untouched for migration reference. Use [Dockerfile.adc](file:///c:/project/SentinelADC/SentinelADC/Dockerfile.adc) and [docker-compose.go.yml](file:///c:/project/SentinelADC/SentinelADC/docker-compose.go.yml) for the Go gateway.
+> **Legacy Node.js Files**: The original Node.js deployment files ([Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml)) are retained untouched for historical migration reference. Use [Dockerfile.adc](../Dockerfile.adc) and [docker-compose.go.yml](../docker-compose.go.yml) for the Go gateway.
 
 ---
 
@@ -76,7 +76,7 @@ docker compose -f docker-compose.go.yml up --build
 
 - **Structured Logs**: Written to `stdout` via `log/slog` (`LOG_FORMAT=json` or `text`, `LOG_LEVEL=info`).
 - **Prometheus Scrape**: `GET /metrics` (unauthenticated, rate-limit exempt). Restrict network access at the ingress/firewall layer in production.
-- **Graceful Shutdown**: On `SIGINT` or `SIGTERM`, `ServerRunner.Shutdown(10s)` stops accepting new connections, drains active requests, flushes queued analytics events within the remaining budget, stops background workers/monitors, closes MongoDB/Redis clients, and closes idle upstream sockets. If in-flight requests exceed the 10s deadline, `srv.Close()` force-closes remaining connections.
+- **Graceful Shutdown**: On `SIGINT` or `SIGTERM`, `ServerRunner.Shutdown(10s)` stops accepting new connections, drains active requests (`srv.Close()` on timeout), and calls `App.CloseWithContext(overallCtx)` to flush queued analytics events, stop `AnalyticsWorker`, `HealthMonitor`, and `AnomalyDetector` via `StopWithContext` bounded by the same overall deadline, close MongoDB/Redis clients, and close idle upstream sockets. If an arbitrary `OnAnomaly` callback or non-cancelable probe blocks past the deadline, `StopWithContext` returns `ctx.Err()` promptly and prevents restart.
 
 ---
 

@@ -1,6 +1,6 @@
 # SentinelADC Configuration Reference
 
-All configuration is loaded from environment variables via `config.LoadFromEnv()` / `config.LoadWithLookup()` in [config.go](file:///c:/project/SentinelADC/SentinelADC/internal/config/config.go) and validated on startup before any listeners bind.
+All configuration is loaded from environment variables via `config.LoadFromEnv()` / `config.LoadWithLookup()` in [config.go](../internal/config/config.go) and validated on startup before any listeners bind.
 
 ---
 

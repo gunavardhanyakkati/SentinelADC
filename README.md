@@ -1,6 +1,6 @@
 # SentinelADC — Layer-7 Application Delivery Controller & Reverse Proxy (Go)
 
-**SentinelADC** is a cloud-native Layer-7 Application Delivery Controller (ADC), load balancer, and reverse proxy written in Go (`go1.27.4`), inspired by F5 BIG-IP concepts. Originally prototyped in Node.js (preserved in `src/` for migration parity), the gateway has been migrated across 10 controlled stages to Go for native concurrency, bounded memory, true response streaming, and predictable operational lifecycle management.
+**SentinelADC** is a custom Layer-7 Application Delivery Controller (ADC), load balancer, and reverse proxy written in Go (`go1.27.4`). Originally prototyped in Node.js (preserved in `src/` as historical reference and for behavioral parity tests), the gateway has been migrated across 10 controlled stages (plus Stage 10.1–10.2 hardening) to Go for native concurrency, bounded memory, true response streaming, and predictable operational lifecycle management.
 
 ---
 
@@ -13,7 +13,7 @@
 - **Distributed Rate Limiting & Anomaly Detection**: Exact-rational token bucket (Redis atomic Lua script with 32-shard in-memory fallback) and EWMA/Z-score statistical anomaly detector.
 - **HTTP Response Caching**: Redis-backed shared cache with bounded in-memory LRU fallback, `Vary` variant verification, `Cache-Control` / `Expires` / `Set-Cookie` / `HEAD` semantics, `singleflight` stampede protection, and bounded streaming capture.
 - **Observability & Analytics**: Dedicated Prometheus `/metrics` registry (`prometheus/client_golang`), sliding-window backend performance scoring (`/api/metrics`), and bounded non-blocking MongoDB analytics with 1-minute idempotent rollups (`/api/analytics/*`).
-- **TLS & Graceful Shutdown**: Dual HTTP/HTTPS listeners (TLS 1.2+ minimum), host-allowlisted HTTP→HTTPS redirection, and single-budget graceful shutdown.
+- **TLS & Graceful Shutdown**: Dual HTTP/HTTPS listeners (TLS 1.2+ minimum), host-allowlisted HTTP→HTTPS redirection, and single-budget deadline-aware graceful shutdown (`ServerRunner.Shutdown` + `App.CloseWithContext` + subsystem `StopWithContext`).
 
 ---
 

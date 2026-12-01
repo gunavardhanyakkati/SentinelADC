@@ -1,8 +1,12 @@
-# SentinelADC Reference Architecture
+# SentinelADC Reference Architecture (Historical Node.js Prototype)
+
+> **Historical Reference Notice**: This document preserves the original **Node.js prototype** architecture (`src/`) for historical context and behavioral comparison.  
+> For the **current Go implementation** (`cmd/sentinel` and `internal/*`), see [ARCHITECTURE.md](ARCHITECTURE.md), [SUBSYSTEMS.md](SUBSYSTEMS.md), and [FLOW_DIAGRAMS.md](FLOW_DIAGRAMS.md).  
+> Key architectural differences in the Go implementation include: Go `net/http` + shared `http.Transport` pooling instead of Express + `http.Agent`; no automatic upstream request retries in the Go proxy (relying on circuit breakers, active health checks, and draining); `captureResponseWriter` + `singleflight` instead of `res.write`/`res.end` monkey-patching; and deadline-bounded `App.CloseWithContext` / `StopWithContext` lifecycle management.
 
 ## 1. Executive Summary & Design Scope
 
-**SentinelADC** is a custom Layer-7 Reverse Proxy, Load Balancer, and Traffic Management Gateway engineered in Node.js. It is designed as a reference implementation demonstrating modern application delivery concepts, high-throughput HTTP proxying, distributed security controls, upstream fault isolation, and observability pipelines.
+**SentinelADC** was originally prototyped as a custom Layer-7 Reverse Proxy, Load Balancer, and Traffic Management Gateway in Node.js before being migrated to Go. It was designed as a reference implementation demonstrating modern application delivery concepts, HTTP proxying, distributed security controls, upstream fault isolation, and observability pipelines.
 
 ### Core Architectural Goals
 1. **Application-Layer (L7) Traffic Management**: Policy-driven routing, connection pooling, and payload inspection.

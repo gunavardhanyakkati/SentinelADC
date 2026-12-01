@@ -1,12 +1,12 @@
 # SentinelADC Migration Testing & Validation Strategy
 
-> **Execution Summary (Stages 0–10 Complete)**:
+> **Execution Summary (Stages 0–10.2 Complete)**:
 > - `go test ./...`: All 14 Go packages (`cmd/sentinel` + 13 `internal/*` packages) pass.
 > - `go vet ./...`: Passes with 0 warnings.
-> - Original Node.js suite (`$env:REDIS_HOST='offline'; node --test --test-force-exit tests/*.test.js`): 24/24 tests pass across 6 suites.
-> - Environment caveats: `go test -race` is unavailable on the local Windows 32-bit MinGW GCC toolchain (`Illegal System DLL Relocation`); live Redis/MongoDB integration tests skip cleanly when `REDIS_HOST` / `MONGO_URI` are offline/unset.
+> - Original Node.js suite (`$env:REDIS_HOST='offline'; node --test --test-force-exit tests/anomalyDetector.test.js tests/circuitBreaker.test.js tests/connectionDrain.test.js tests/consistentHash.test.js tests/retry.test.js tests/tokenBucket.test.js`): 24/24 tests pass across 6 suites.
+> - Environment caveats: `go test -race` fails on the local Windows 32-bit MinGW GCC toolchain (`cgo: exec gcc: fork/exec C:\MinGW\bin\gcc.exe: {Illegal System DLL Relocation}`); live Redis/MongoDB integration tests (`TestRedisLua_Integration`, `TestRedisCache_Integration`, `TestMongoAnalytics_Integration`) skip cleanly when `REDIS_HOST` / `MONGO_URI` are offline/unset.
 
-This strategy validates behavioural parity between the original Node.js gateway and the new Go implementation across unit correctness, concurrency safety, fault injection, security controls, and load benchmarks.
+This document records the migration testing strategy and reconciles the original plan with the **final Go test suite**. Where the Go implementation intentionally diverged from the Node.js prototype (most notably, omitting automatic upstream retries in `internal/proxy`), those differences are noted below.
 
 ---
 
@@ -29,7 +29,8 @@ Every `internal/*` package maintains isolated table-driven unit tests:
   - Port all 5 assertions from `tests/circuitBreaker.test.js` (`CLOSED` init, 5-failure trip to `OPEN`, 15s cooldown → `HALF_OPEN` allowing 1 probe, probe success → `CLOSED`, manual reset) plus 4xx neutrality and `HALF_OPEN` failure re-trip.
   - Port all 3 assertions from `tests/connectionDrain.test.js` (`draining` exclusion, auto-transition to `offline` at 0 conns, `undrain`, plus drain timeout deadline expiry).
 - **`internal/proxy`**:
-  - Port all 4 assertions from `tests/retry.test.js` (jitter cap `[0, min(500, 50*2^attempt)]`, 3 attempts for `GET`/`HEAD`/`OPTIONS`, immediate 502 for `POST`/`PUT`/`DELETE`, failed backend exclusion).
+  - Tests shared `TransportPool` connection reuse, RFC hop-by-hop header stripping, trusted-proxy `X-Forwarded-*` policy, incremental streaming, single-pass trailer propagation on `io.Copy` success, and circuit-breaker error reporting.
+  - **Note on Retries**: Unlike the legacy Node.js proxy (`tests/retry.test.js`), the Go proxy intentionally does **not** perform automatic upstream retries on failed requests (relying on circuit breakers, active health checks, and draining instead).
 - **`internal/security`**:
   - Port `tests/tokenBucket.test.js` (capacity, continuous refill, `Retry-After`, penalty tightening).
   - Port `tests/anomalyDetector.test.js` (10s window, EWMA $\alpha=0.3$, `z >= 3.0 && rate >= 15`, `autoEnforce` penalty).
@@ -37,23 +38,24 @@ Every `internal/*` package maintains isolated table-driven unit tests:
 
 ---
 
-## 3. Integration Testing (`tests/integration`)
+## 3. Integration Testing (`cmd/sentinel/stage10_integration_test.go` & Package Suites)
 
-Using `httptest.Server` for upstream mocks and real/containerized Redis & MongoDB:
+Using `httptest.Server` for upstream mocks and optional live Redis & MongoDB (skipping cleanly when offline):
 - Full middleware pipeline ordering: verify `WAF` blocks `GET /?q=<script>alert(1)</script>` with `403` **even after** `/` is cached (`X-Cache: HIT` is never returned for malicious query strings).
-- Verify `OPTIONS` CORS preflight returns `204` with all 6 `Access-Control-Expose-Headers`.
 - Verify `/api/*` routes are never proxied to backends, while all other paths are proxied.
-- Verify JWT login (`POST /api/security/login`) and `401` enforcement across all protected routes (`/api/admin/*`, `/api/analytics/*`, `/api/resilience/*`, `/api/health/:id/override`, `DELETE /api/cache*`, `/api/security/*` except `/login`).
-- Verify `X-Correlation-ID` propagation from client → Go logs → upstream backend (`req.headers['x-correlation-id']`) → client response.
+- Verify JWT login (`POST /api/security/login`) and `401`/`403` enforcement across all protected routes (`isProtectedEndpoint` in `cmd/sentinel/main.go`).
+- Verify `X-Request-ID` / `X-Correlation-ID` propagation from client → Go logs → upstream backend → client response.
+- Verify TLS 1.2+ listener startup, invalid-cert failure, host-allowlisted HTTP→HTTPS redirect, graceful in-flight draining, analytics flushing, and `App.CloseWithContext` / `StopWithContext` overall deadline enforcement.
 
 ---
 
 ## 4. Concurrent Request & Race Detection (`go test -race`)
 
-Every package and integration suite **must** pass under Go's race detector:
+In Linux/CI environments with CGO enabled, run Go's race detector with:
 ```bash
 go test -race -count=1 ./...
 ```
+*(On the local Windows 32-bit MinGW GCC development machine, `go test -race` fails at cgo build with `C:\MinGW\bin\gcc.exe: {Illegal System DLL Relocation}` and is not reported as passing.)*
 Dedicated high-concurrency stress tests (50–200 goroutines) target every shared mutable structure:
 1. **Routing + Dynamic Weight/Algorithm Switching**: 100 goroutines calling `SelectBackend` while 2 goroutines toggle `SetAlgorithm` across all 5 strategies and mutate `Weight`.
 2. **Active Connections & Draining**: 100 concurrent slow requests while `DrainBackend` and `UndrainBackend` execute mid-flight; assert `activeConnections == 0` when all requests finish.
@@ -67,9 +69,9 @@ Dedicated high-concurrency stress tests (50–200 goroutines) target every share
 
 | Failure Scenario | Injection Method | Expected Go Behaviour | Verification |
 |---|---|---|---|
-| **Single Backend Unavailable** | Close 1 of 3 `httptest.Server`s | `GET`/`HEAD`/`OPTIONS` retries on healthy backend and returns `200`; `POST` returns `502` immediately; 5 failures trip CB `OPEN`. | Assert response status, attempt count (`X-Backend-ID`), CB state `OPEN`. |
-| **All Backends Unavailable** | Close all 3 backends | Returns `502 Bad Gateway` JSON; `/api/status` reports `status: "degraded"`, `healthy: 0`; `/api/health` reports `status: "red"`. | Assert 502 JSON & status endpoints. |
-| **Backend Slow / Timeout** | Backend sleeps `> PROXY_TIMEOUT` (or test-configured 200ms) | Proxy times out and triggers idempotent retry (for GET) or 502; `HealthMonitor` marks timeout failure after `HEALTH_CHECK_TIMEOUT`. | Assert timeout error recorded in `MetricsStore` & `CircuitBreaker`. |
+| **Single Backend Unavailable** | Close 1 of 3 `httptest.Server`s | Returns `502 Bad Gateway`; 5 consecutive 5xx/transport failures trip that backend's circuit breaker `OPEN` so subsequent requests route to healthy backends. | Assert 502 status and CB state `OPEN`. |
+| **All Backends Unavailable** | Close all 3 backends | Returns `502 Bad Gateway` JSON; `/api/status` reports `status: "degraded"`, `healthy: 0`; `/api/health` reports `status: "red"` (`503`). | Assert 502 JSON & status endpoints. |
+| **Backend Slow / Timeout** | Backend sleeps `> ResponseHeaderTimeout` (or test-configured timeout) | Proxy returns `502`/`504` and records failure in `CircuitBreaker`; `HealthMonitor` marks timeout failure after `HEALTH_CHECK_TIMEOUT`. | Assert timeout error recorded in `MetricsStore` & `CircuitBreaker`. |
 | **Circuit Breaker Transitions** | Return 500s x5 → wait cooldown → return 200 | `CLOSED` → `OPEN` → `HALF_OPEN` (1 live probe allowed, 2nd concurrent probe blocked) → `CLOSED`. Also verify `HALF_OPEN` failure re-trips `OPEN`. | Assert state transitions, `securityLogger` event, and live probe routing! |
 | **Redis Unavailable** | Stop Redis / invalid port / `REDIS_HOST=offline` | Gateway starts & runs cleanly; `RateLimiter` switches to memory Token Bucket; `CacheMiddleware` switches to memory cache (or bypasses cleanly); zero 500s. | Assert 200s on proxy, `X-RateLimit-*` present, and automatic recovery when Redis restarts. |
 | **MongoDB Unavailable** | Stop Mongo / invalid URI | Gateway falls back to `memoryLogs` (cap 1000) and `memoryAggregates` (cap 60); `/api/analytics/*` still returns computed summaries (`dbConnected: true` in fallback mode, matching Node!). | Assert `/api/analytics/realtime` & `/historical` return data without errors. |
@@ -103,19 +105,8 @@ Dedicated high-concurrency stress tests (50–200 goroutines) target every share
 
 ---
 
-## 8. Load Testing & Benchmarking (Preserving Existing Scenarios)
+## 8. Benchmarks (`cmd/sentinel/benchmark_parity_test.go` & Legacy `benchmarks/run.js`)
 
-Preserve the exact 4 scenarios in `benchmarks/run.js` (`30s` duration, `100` concurrent connections, `pipelining: 1`, `3` `backends/server.js` instances with `SIMULATE_LATENCY=false`, `REDIS_URL=offline`, `MONGO_URI=offline`, `RATE_LIMIT_MAX_REQUESTS=1000000`, `TLS_ENABLED=true`):
-
-1. **Scenario 1**: Raw HTTP Reverse Proxying (`POST /` JSON `{"ping":"pong"}` to `http://127.0.0.1:3000`).
-2. **Scenario 2**: Cached Proxy Hit (`GET /` to `http://127.0.0.1:3000` after warm-up).
-3. **Scenario 3**: WAF Attack Screening (`POST /` JSON SQLi payload — run **both** with WAF body inspection disabled for apples-to-apples Node parity and with WAF body inspection enabled to measure body-scan cost).
-4. **Scenario 4**: HTTPS TLS Termination (`POST /` JSON `{"ping":"pong"}` to `https://127.0.0.1:8443`).
-
-### Measurable Acceptance Criteria (No Invented Speedups)
-- **Correctness & Stability**:
-  - `go test -race ./...`: **0** data races, **100%** tests passing.
-  - All 4 Autocannon 30s/100-conn scenarios: **0 errors, 0 socket timeouts (`0.00%` error rate)**.
-  - Memory stability: RSS under 30s load returns to steady state without unbounded growth (`pprof` heap check).
-- **Performance Floor (Parity Gate)**:
+- **Go Benchmarks**: Run `go test -bench=BenchmarkParity -benchmem -run=NONE ./cmd/sentinel/...` and subsystem `testing.B` benchmarks (`internal/routing`, `internal/proxy`, `internal/cache`, `internal/metrics`). See [docs/BENCHMARK_COMPARISON.md](../docs/BENCHMARK_COMPARISON.md) for measured numbers and methodology.
+- **Historical Node.js Scenarios**: `benchmarks/run.js` preserves the original 4 `autocannon` scenarios for the Node.js prototype (`src/`). No side-by-side `autocannon` comparison against the Go binary has been executed in this repository.
   - Go implementation must meet or exceed the recorded Node.js baseline (`benchmarks/results/baseline.md`: 753 RPS raw / 128 ms p50; 586–1,213 RPS cached; 510 RPS TLS) measured on the **same machine** under identical `autocannon` settings, with actual Go RPS, p50, p97.5, p99, max latency, and RSS recorded empirically post-migration.

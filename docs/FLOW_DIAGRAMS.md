@@ -74,6 +74,6 @@ sequenceDiagram
   SRV-->>SIG: Drained (or srv.Close() on timeout)
   SIG->>COL: Stop(remaining) & flush batch
   COL-->>SIG: Flushed (unflushed counted as Dropped)
-  SIG->>WRK: Stop AnalyticsWorker, HealthMonitor, AnomalyDetector
+  SIG->>WRK: StopWithContext (AnalyticsWorker, HealthMonitor, AnomalyDetector)
   SIG->>DB: Close MongoDB, RateLimiter, CacheStore, TransportPool
 ```

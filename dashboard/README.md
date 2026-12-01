@@ -1,4 +1,6 @@
-# React + TypeScript + Vite
+# SentinelADC Dashboard (React + TypeScript + Vite)
+
+> Frontend UI workspace for SentinelADC (originally scaffolded from the React + TypeScript + Vite template).
 
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 

@@ -6,7 +6,7 @@ This document describes the architecture of the Go implementation of **SentinelA
 
 ## 1. Application Initialization & Dependency Wiring
 
-`NewApp(cfg, logger)` in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go) constructs all subsystems in dependency order:
+`NewApp(cfg, logger)` in [main.go](../cmd/sentinel/main.go) constructs all subsystems in dependency order:
 
 1. **Backend Pool & Draining**: `backend.NewPoolFromURLs(cfg.Backends)` creates `backend-1..N` with staggered initial weights (`3, 2, 1...` matching Node.js) and attaches `backend.NewDrainManager(pool)`.
 2. **Routing Engine**: `routing.NewEngine(pool, AlgorithmRoundRobin, nil)` initializes the 5 load-balancing strategies and atomic consistent-hash ring cache.
@@ -33,7 +33,7 @@ This document describes the architecture of the Go implementation of **SentinelA
 
 ## 3. Request Lifecycle & Middleware Order
 
-Every incoming request traverses the exact middleware chain assembled in [main.go](file:///c:/project/SentinelADC/SentinelADC/cmd/sentinel/main.go):
+Every incoming request traverses the exact middleware chain assembled in [main.go](../cmd/sentinel/main.go):
 
 ```mermaid
 flowchart TD
@@ -81,14 +81,16 @@ flowchart TD
   SRV -->|"Timeout"| FORCE["Force srv.Close() & join errors"]
   SRV -->|"Drained"| ACOL["2. AnalyticsCollector.Stop(remaining) — stop enqueue & flush batch"]
   FORCE --> ACOL
-  ACOL --> AWRK["3. AnalyticsWorker.Stop() — finish active 1m rollup"]
-  AWRK --> HMON["4. HealthMonitor.Stop() — cancel probes, wg.Wait(), CloseIdleConnections()"]
-  HMON --> ADET["5. AnomalyDetector.Stop() — stop EWMA evaluation loop"]
+  ACOL --> AWRK["3. AnalyticsWorker.StopWithContext(wCtx) — finish or cancel 1m rollup"]
+  AWRK --> HMON["4. HealthMonitor.StopWithContext(mCtx) — cancel & join probes, CloseIdleConnections()"]
+  HMON --> ADET["5. AnomalyDetector.StopWithContext(aCtx) — stop EWMA evaluation loop"]
   ADET --> DB["6. Close AnalyticsStore (MongoDB), RateLimiter (Redis), CacheStore (Redis)"]
   DB --> TP["7. TransportPool.Close() — CloseIdleConnections()"]
 ```
 
-- `App.Close()` / `App.CloseWithContext()` are guarded by `sync.Once` and block concurrent callers on `<-a.closeDone` until shutdown actually finishes.
+- `App.Close()` / `App.CloseWithContext(ctx)` initiate `runShutdown(ctx)` at most once via `sync.Once` in a dedicated goroutine, and each caller waits on `select { case <-a.closeDone: case <-ctx.Done(): }`. A short-deadline caller returns promptly when its own context expires while longer-lived callers wait for actual completion.
+- Subsystem contexts (`wCtx`, `mCtx`, `aCtx`, `dbCtx`) are derived directly from `ctx` via `context.WithTimeout(ctx, 2*time.Second)` so they never extend the caller's overall deadline.
 - `AnalyticsCollector` remains open while `http.Server.Shutdown` drains in-flight requests, ensuring completing requests can still enqueue analytics events before the collector flushes.
+- **Limitation**: If an arbitrary `OnAnomaly` listener callback or non-cancelable HTTP probe blocks past `ctx.Done()`, Go cannot forcibly terminate that goroutine; `StopWithContext` returns `ctx.Err()` by the deadline and prevents the subsystem from restarting.
 
 For detailed behavior of each subsystem, see [SUBSYSTEMS.md](SUBSYSTEMS.md) and [FLOW_DIAGRAMS.md](FLOW_DIAGRAMS.md).

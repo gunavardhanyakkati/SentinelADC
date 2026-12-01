@@ -27,19 +27,19 @@ Five strategies are supported and switchable at runtime via `PUT /api/admin/algo
 ## 3. Reverse Proxy (`internal/proxy`)
 
 - **Connection Pooling (`TransportPool`)**: Single shared `*http.Transport` (`MaxIdleConns: 1000`, `MaxIdleConnsPerHost: 256`, `MaxConnsPerHost: 1000`, `IdleConnTimeout: 30s`, `ResponseHeaderTimeout: 30s`, `DialTimeout: 10s`). Logical `activeConnections` is tracked separately from physical TCP sockets.
-- **Header & Trust Policy (`headers.go`)**: Strips RFC hop-by-hop headers and `Connection`-named headers. Only peers matching `TrustedProxies` (loopback `127.0.0.1/32`, `::1/128` by default) preserve incoming `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto`; untrusted peers have spoofed forwarding headers stripped. Rewrites `Host` to target backend (`changeOrigin`).
-- **Streaming & Trailers**: `streamingWriter` writes via `io.Copy` and flushes immediately via `http.ResponseController`, preserving HTTP trailers.
+- **Header & Trust Policy (`headers.go`, `observability/trusted_proxy.go`)**: Strips RFC hop-by-hop headers and `Connection`-named headers. Only peers matching `TrustedProxies` (loopback `127.0.0.1/32`, `::1/128` by default) preserve incoming `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto`; untrusted peers have spoofed forwarding headers stripped. If `TrustedProxies` is explicitly configured with `*`, `ResolveClientIP` scans `X-Forwarded-For` left-to-right for the first valid IP (unsafe if exposed directly to untrusted clients). Rewrites `Host` to target backend (`changeOrigin`).
+- **Streaming & Trailers**: `streamingWriter` writes via `io.Copy` and flushes immediately via `http.ResponseController`, propagating HTTP response trailers once and only when `io.Copy` completes without error.
 - **Limitations**: WebSocket / `Upgrade` requests are unsupported and stripped. Automatic upstream retries on failed requests are **not** implemented in the Go proxy (relying on circuit breakers and active health checks instead).
 
 ---
 
 ## 4. Security (`internal/security`)
 
-- **JWT (`jwt.go`)**: HS256 Bearer tokens (`username`, `role`, `iat`, `exp`), enforcing `4096`-byte max token size, timestamp validity, and strict `admin` role on protected routes (`isProtectedEndpoint` in `main.go`). Production mode rejects default credentials and weak/default secrets.
+- **JWT (`jwt.go`)**: HS256 Bearer tokens (`username`, `role`, `iat`, `exp`), enforcing `4096`-byte max token size, timestamp validity (`nowSec >= exp` rejected as expired), and strict `admin` role on protected routes (`isProtectedEndpoint` in `main.go`). Production mode rejects default credentials and weak/default secrets.
 - **Login**: Uses `crypto/subtle.ConstantTimeCompare` for credential checks.
 - **IP Blocklist (`blocklist.go`)**: Process-local IP/CIDR blocklist with TTL and IPv4-mapped IPv6 normalization.
 - **Header Validator (`headers.go`)**: Rejects invalid `Host` headers and known scanner User-Agents.
-- **WAF (`waf.go`)**: Signature-based regex detection (SQLi/XSS) with bounded body inspection (`64 KiB` default, supporting bounded gzip decompression while forwarding original compressed bytes). Binary/multipart payloads and bytes beyond `WAF_MAX_BODY_BYTES` are not inspected.
+- **WAF (`waf.go`)**: Signature-based regex detection (SQLi/XSS) with bounded body inspection (`64 KiB` default, supporting bounded gzip decompression while forwarding original compressed bytes). Restores consumed/partial body bytes + `Close()` even on read errors and fails closed with `400 Bad Request`. Binary/multipart payloads and bytes beyond `WAF_MAX_BODY_BYTES` are not inspected.
 - **Audit Ring (`audit.go`)**: Bounded 100-event ring buffer with sensitive-field redaction and structured `slog` output.
 
 ---
@@ -75,4 +75,4 @@ Five strategies are supported and switchable at runtime via `PUT /api/admin/algo
 
 - **TLS**: Validates and loads X.509 key pairs before binding listeners; enforces `MinVersion: tls.VersionTLS12`.
 - **Redirect Security**: Never reads `X-Forwarded-Host`; validates `Host` against `TLS_ALLOWED_HOSTS`; normalizes `Path`/`RawPath` without double-escaping and prevents `//evil.com` open redirects; exempts `GET /api/status/ping` for container healthchecks.
-- **Shutdown**: Single bounded overall deadline (`10s`) draining HTTP+HTTPS (`srv.Close()` on timeout), flushing analytics, stopping workers/monitors, closing MongoDB/Redis/cache, and closing idle upstream sockets (`sync.Once` + `closeDone`).
+- **Shutdown**: Single bounded overall deadline (`10s` in `ServerRunner.Shutdown`) draining HTTP+HTTPS (`srv.Close()` on timeout), flushing analytics, stopping `AnalyticsWorker`, `HealthMonitor`, and `AnomalyDetector` via `StopWithContext` derived from the caller's deadline, closing MongoDB/Redis/cache, and closing idle upstream sockets (`sync.Once` + `closeDone` with prompt return for short-deadline callers).

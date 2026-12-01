@@ -51,4 +51,4 @@ Measured on the same `12th Gen Intel(R) Core(TM) i5-12500H` (`windows/amd64`):
 
 ## 3. Legacy Node.js Baseline (Historical Reference)
 
-The legacy Node.js `autocannon` results (30s, 100 concurrent connections across 3 Node.js mock backends) are preserved in [benchmarks/results/baseline.md](file:///c:/project/SentinelADC/SentinelADC/benchmarks/results/baseline.md) and [benchmarks/run.js](file:///c:/project/SentinelADC/SentinelADC/benchmarks/run.js). Because those runs used a different harness (`autocannon` + separate OS processes) and were not re-executed alongside the Go binary in this environment, they are kept strictly as historical Node.js reference data.
+The legacy Node.js `autocannon` results (30s, 100 concurrent connections across 3 Node.js mock backends) are preserved in [benchmarks/results/baseline.md](../benchmarks/results/baseline.md) and [benchmarks/run.js](../benchmarks/run.js). Because those runs used a different harness (`autocannon` + separate OS processes) and were not re-executed alongside the Go binary in this environment, they are kept strictly as historical Node.js reference data.
