@@ -17,6 +17,9 @@ type Worker struct {
 	logger   *slog.Logger
 	nowFn    func() time.Time
 
+	runCtx    context.Context
+	runCancel context.CancelFunc
+
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
@@ -33,12 +36,15 @@ func NewWorker(store *Store, interval time.Duration, logger *slog.Logger, nowFn 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &Worker{
-		store:    store,
-		interval: interval,
-		logger:   logger,
-		nowFn:    nowFn,
-		stopCh:   make(chan struct{}),
+		store:     store,
+		interval:  interval,
+		logger:    logger,
+		nowFn:     nowFn,
+		runCtx:    runCtx,
+		runCancel: runCancel,
+		stopCh:    make(chan struct{}),
 	}
 }
 
@@ -53,7 +59,7 @@ func (w *Worker) Start() {
 		for {
 			select {
 			case <-ticker.C:
-				w.RunOnce(context.Background())
+				w.RunOnce(w.runCtx)
 			case <-w.stopCh:
 				return
 			}
@@ -79,8 +85,34 @@ func (w *Worker) RunOnce(ctx context.Context) {
 
 // Stop signals the rollup worker to stop and waits for any active rollup to finish.
 func (w *Worker) Stop() {
+	w.StopWithContext(context.Background())
+}
+
+// StopWithContext signals the rollup worker to stop, canceling any in-flight rollup
+// if ctx expires so shutdown stays bounded by the caller's deadline.
+func (w *Worker) StopWithContext(ctx context.Context) {
 	w.stopOnce.Do(func() {
 		close(w.stopCh)
 	})
-	w.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		if w.runCancel != nil {
+			w.runCancel()
+		}
+	case <-ctx.Done():
+		if w.runCancel != nil {
+			w.runCancel()
+		}
+		select {
+		case <-done:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

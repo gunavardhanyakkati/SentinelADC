@@ -98,3 +98,39 @@ func TestAudit_ConcurrentRollupAndRepeatedClose(t *testing.T) {
 	_ = store.Close(context.Background())
 	_ = store.Close(context.Background())
 }
+
+func TestAudit_WorkerStopWithContextBoundedDeadline(t *testing.T) {
+	cfg := config.DefaultConfig().Mongo
+	cfg.URI = "offline"
+	store := NewStore(cfg, nil, time.Now)
+	worker := NewWorker(store, 10*time.Millisecond, nil, time.Now)
+	worker.Start()
+
+	// Verify StopWithContext completes cleanly and is safe on repeated calls
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	worker.StopWithContext(ctx)
+	if time.Since(start) > time.Second {
+		t.Fatalf("expected StopWithContext to return promptly, took %v", time.Since(start))
+	}
+
+	// Simulate an already-canceled context with an in-flight RunOnce
+	w2 := NewWorker(store, time.Hour, nil, time.Now)
+	w2.wg.Add(1)
+	unblocked := make(chan struct{})
+	go func() {
+		defer w2.wg.Done()
+		<-w2.runCtx.Done()
+		close(unblocked)
+	}()
+
+	expiredCtx, expiredCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer expiredCancel()
+	start2 := time.Now()
+	w2.StopWithContext(expiredCtx)
+	<-unblocked
+	if time.Since(start2) > time.Second {
+		t.Fatalf("expected StopWithContext to cancel blocked rollup within deadline, took %v", time.Since(start2))
+	}
+}

@@ -418,3 +418,50 @@ func TestStage10_ShutdownTimeoutForcesClose(t *testing.T) {
 		t.Fatalf("client connection was not forcefully closed on shutdown timeout")
 	}
 }
+
+func TestStage10_SlowHealthProbeBoundedShutdown(t *testing.T) {
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	defer close(releaseProbe)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			select {
+			case <-probeEntered:
+			default:
+				close(probeEntered)
+			}
+			select {
+			case <-releaseProbe:
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Backends = []string{upstream.URL}
+	cfg.Redis.Host = "offline"
+	cfg.Mongo.URI = "offline"
+	cfg.Health.Interval = 30 * time.Millisecond
+	cfg.Health.Timeout = 20 * time.Millisecond
+	// Override monitor timeout indirectly via fast interval; probe blocks on server until canceled
+	app, err := NewApp(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	app.HealthMonitor.Start()
+
+	<-probeEntered
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	app.CloseWithContext(closeCtx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected CloseWithContext to bound slow health probe shutdown, took %v", elapsed)
+	}
+}

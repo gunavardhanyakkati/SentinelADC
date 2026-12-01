@@ -262,15 +262,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.notifyTransaction(result.Backend.ID(), resp.StatusCode, time.Since(txStart), resp.StatusCode >= 500 || copyErr != nil)
 
-	// Copy trailers after upstream body EOF is reached
-	for k, vv := range resp.Trailer {
-		for _, v := range vv {
-			w.Header().Add(http.TrailerPrefix+k, v)
-		}
-	}
-	for k, vv := range resp.Trailer {
-		for _, v := range vv {
-			w.Header().Add(http.TrailerPrefix+k, v)
+	if copyErr == nil {
+		// Copy trailers only after upstream body EOF is reached cleanly
+		for k, vv := range resp.Trailer {
+			for _, v := range vv {
+				w.Header().Add(http.TrailerPrefix+k, v)
+			}
 		}
 	}
 }

@@ -801,3 +801,71 @@ func TestProxy_CircuitBreakerIntegration(t *testing.T) {
 		t.Fatalf("expected CircuitClosed after successful trial probe, got %s", b.CircuitState())
 	}
 }
+
+func TestProxy_MultipleTrailersPropagatedOnceAndNotOnCopyError(t *testing.T) {
+	t.Run("multiple trailers propagated exactly once on clean stream", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Add("Trailer", "X-One")
+			w.Header().Add("Trailer", "X-Two")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk-1-"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte("chunk-2"))
+			w.Header().Set("X-One", "val1")
+			w.Header().Set("X-Two", "val2")
+		}))
+		defer upstream.Close()
+
+		handler, _, _, tp := setupTestProxy(t, []string{upstream.URL}, routing.AlgorithmRoundRobin)
+		defer tp.Close()
+
+		gw := httptest.NewServer(handler)
+		defer gw.Close()
+
+		resp, err := http.Get(gw.URL + "/multi-trailers")
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if string(body) != "chunk-1-chunk-2" {
+			t.Fatalf("unexpected body: %q", string(body))
+		}
+		if vals := resp.Trailer.Values("X-One"); len(vals) != 1 || vals[0] != "val1" {
+			t.Fatalf("expected X-One trailer exactly once with val1, got %v", vals)
+		}
+		if vals := resp.Trailer.Values("X-Two"); len(vals) != 1 || vals[0] != "val2" {
+			t.Fatalf("expected X-Two trailer exactly once with val2, got %v", vals)
+		}
+	})
+
+	t.Run("trailers not propagated when upstream body copy fails", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("ResponseWriter does not support Hijacker")
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				t.Fatalf("Hijack failed: %v", err)
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-One\r\n\r\n5\r\nhello\r\n")
+			_ = rw.Flush()
+			_ = conn.Close()
+		}))
+		defer upstream.Close()
+
+		handler, _, _, tp := setupTestProxy(t, []string{upstream.URL}, routing.AlgorithmRoundRobin)
+		defer tp.Close()
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/broken-trailer", nil))
+
+		if len(rec.Result().Trailer) != 0 {
+			t.Fatalf("expected no trailers propagated on failed copy, got %v", rec.Result().Trailer)
+		}
+	})
+}

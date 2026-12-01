@@ -53,7 +53,7 @@ func (c *Claims) Valid(now time.Time) error {
 	}
 
 	nowSec := now.Unix()
-	if nowSec > c.ExpiresAt {
+	if nowSec >= c.ExpiresAt {
 		return ErrTokenExpired
 	}
 	// Allow small clock skew of 5 seconds for iat

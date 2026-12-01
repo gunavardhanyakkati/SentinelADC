@@ -183,6 +183,14 @@ func (rc *readCloserWrapper) Close() error {
 	return nil
 }
 
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
 // Middleware creates the WAF inspection HTTP middleware.
 func (w *WAF) Middleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -246,21 +254,29 @@ func (w *WAF) Middleware() func(http.Handler) http.Handler {
 					// Read bounded payload into buffer
 					limitedReader := io.LimitReader(r.Body, w.cfg.MaxBodyBytes+1)
 					bodyBytes, err := io.ReadAll(limitedReader)
-					if err == nil && len(bodyBytes) > 0 {
+
+					// Always restore consumed bytes and preserve underlying Close()
+					if err != nil {
+						r.Body = &readCloserWrapper{
+							Reader: io.MultiReader(bytes.NewReader(bodyBytes), errReader{err: err}),
+							closer: origCloser,
+						}
+					} else {
+						r.Body = &readCloserWrapper{
+							Reader: io.MultiReader(bytes.NewReader(bodyBytes), origCloser),
+							closer: origCloser,
+						}
+					}
+
+					if len(bodyBytes) > 0 {
 						// Determine if body exceeded inspection limit
 						inspectedBytes := bodyBytes
 						if int64(len(bodyBytes)) > w.cfg.MaxBodyBytes {
 							inspectedBytes = bodyBytes[:w.cfg.MaxBodyBytes]
 						}
 
-						// Reconstruct full body reader preserving underlying closer
-						r.Body = &readCloserWrapper{
-							Reader: io.MultiReader(bytes.NewReader(bodyBytes), origCloser),
-							closer: origCloser,
-						}
-
-						// If GetBody was supported, update it
-						if int64(len(bodyBytes)) <= w.cfg.MaxBodyBytes {
+						// If GetBody was supported, update it when body is complete and within limit
+						if err == nil && int64(len(bodyBytes)) <= w.cfg.MaxBodyBytes {
 							captured := make([]byte, len(bodyBytes))
 							copy(captured, bodyBytes)
 							r.GetBody = func() (io.ReadCloser, error) {
@@ -285,7 +301,7 @@ func (w *WAF) Middleware() func(http.Handler) http.Handler {
 						// Attempt JSON structured scan if JSON content-type
 						var parsedBody any
 						if strings.Contains(strings.ToLower(contentType), "application/json") {
-							if err := json.Unmarshal(payloadForScan, &parsedBody); err == nil {
+							if jsonErr := json.Unmarshal(payloadForScan, &parsedBody); jsonErr == nil {
 								if match := w.ScanGeneric(parsedBody); match != nil {
 									w.rejectRequest(rw, r, "request-body", "request payload", match)
 									return
@@ -304,6 +320,17 @@ func (w *WAF) Middleware() func(http.Handler) http.Handler {
 								return
 							}
 						}
+					}
+
+					// Fail closed if the request body failed to read reliably
+					if err != nil {
+						rw.Header().Set("Content-Type", "application/json")
+						rw.WriteHeader(http.StatusBadRequest)
+						_ = json.NewEncoder(rw).Encode(WAFErrorResponse{
+							Error:      "Bad Request — failed to read request body",
+							StatusCode: http.StatusBadRequest,
+						})
+						return
 					}
 				}
 			}

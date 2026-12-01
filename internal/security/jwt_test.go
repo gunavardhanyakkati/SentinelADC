@@ -217,3 +217,36 @@ func TestJWT_OversizedToken(t *testing.T) {
 	}
 }
 
+func TestJWT_ExpirationBoundaryDeterministicClock(t *testing.T) {
+	jwtSvc, err := NewJWTService(testSecret, nil)
+	if err != nil {
+		t.Fatalf("NewJWTService: %v", err)
+	}
+
+	issued := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := issued
+	jwtSvc.SetClock(func() time.Time { return now })
+
+	tok, err := jwtSvc.GenerateToken("admin", "admin", 60*time.Second)
+	if err != nil {
+		t.Fatalf("GenerateToken: %v", err)
+	}
+
+	// now < exp -> accepted
+	now = issued.Add(59 * time.Second)
+	if _, err := jwtSvc.VerifyToken(tok); err != nil {
+		t.Fatalf("expected token valid at now < exp, got %v", err)
+	}
+
+	// now == exp -> rejected (RFC 7519 standard semantics)
+	now = issued.Add(60 * time.Second)
+	if _, err := jwtSvc.VerifyToken(tok); err != ErrTokenExpired {
+		t.Fatalf("expected ErrTokenExpired at now == exp, got %v", err)
+	}
+
+	// now > exp -> rejected
+	now = issued.Add(61 * time.Second)
+	if _, err := jwtSvc.VerifyToken(tok); err != ErrTokenExpired {
+		t.Fatalf("expected ErrTokenExpired at now > exp, got %v", err)
+	}
+}

@@ -382,3 +382,35 @@ func TestTrustedProxyChecker_And_ResolveClientIP(t *testing.T) {
 		}
 	})
 }
+
+func TestTrustedProxyChecker_TrustAllAndEdgeCases(t *testing.T) {
+	trustAllChecker, err := NewTrustedProxyChecker([]string{"*"})
+	if err != nil {
+		t.Fatalf("NewTrustedProxyChecker: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		expected   string
+	}{
+		{"single IPv4", "10.0.0.1:1234", "203.0.113.10", "203.0.113.10"},
+		{"client and proxy1", "10.0.0.1:1234", "203.0.113.10, 198.51.100.2", "203.0.113.10"},
+		{"client proxy1 proxy2", "10.0.0.1:1234", "203.0.113.10, 198.51.100.2, 10.1.1.1", "203.0.113.10"},
+		{"IPv6 chain", "10.0.0.1:1234", "2001:db8::1, 2001:db8::2", "2001:db8::1"},
+		{"malformed prefix skipped", "10.0.0.1:1234", "not-an-ip, 203.0.113.44, 198.51.100.2", "203.0.113.44"},
+		{"all malformed falls back to peer", "192.0.2.55:9999", "invalid, ???", "192.0.2.55"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header.Set("X-Forwarded-For", tc.xff)
+			if got := ResolveClientIP(req, trustAllChecker); got != tc.expected {
+				t.Fatalf("expected %q, got %q", tc.expected, got)
+			}
+		})
+	}
+}

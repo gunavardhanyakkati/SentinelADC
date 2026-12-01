@@ -386,10 +386,14 @@ func (a *App) CloseWithContext(ctx context.Context) {
 			a.AnalyticsCollector.Stop(remaining(timeout))
 		}
 		if a.AnalyticsWorker != nil {
-			a.AnalyticsWorker.Stop()
+			wCtx, wCancel := context.WithTimeout(context.Background(), remaining(2*time.Second))
+			a.AnalyticsWorker.StopWithContext(wCtx)
+			wCancel()
 		}
 		if a.HealthMonitor != nil {
-			a.HealthMonitor.Stop()
+			mCtx, mCancel := context.WithTimeout(context.Background(), remaining(2*time.Second))
+			a.HealthMonitor.StopWithContext(mCtx)
+			mCancel()
 		}
 		if a.AnomalyDetector != nil {
 			a.AnomalyDetector.Stop()

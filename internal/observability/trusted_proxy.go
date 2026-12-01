@@ -98,12 +98,16 @@ func RemoteIP(remoteAddr string) string {
 // ResolveClientIP inspects an incoming request and determines the authentic client IP.
 //
 // Security Policy:
-// 1. If checker is nil or IsTrusted(r.RemoteAddr) is false:
-//    The immediate connecting peer is UNTRUSTED. Any client-supplied X-Forwarded-For
-//    header is ignored to prevent IP spoofing, and the peer's RemoteAddr is returned.
-// 2. If IsTrusted(r.RemoteAddr) is true:
-//    The immediate peer is a verified trusted upstream proxy. The incoming X-Forwarded-For
-//    chain is parsed from right to left to locate the first untrusted client IP.
+//  1. If checker is nil or IsTrusted(r.RemoteAddr) is false:
+//     The immediate connecting peer is UNTRUSTED. Any client-supplied X-Forwarded-For
+//     header is ignored to prevent IP spoofing, and the peer's RemoteAddr is returned.
+//  2. If checker.trustAll is true ("*" or "all"):
+//     Every proxy hop is trusted, so the original client is the leftmost valid IP in
+//     X-Forwarded-For. WARNING: trustAll is unsafe if the gateway is directly exposed
+//     to untrusted clients, because clients can spoof X-Forwarded-For arbitrarily.
+//  3. Otherwise (normal trusted-proxy mode):
+//     The immediate peer is a verified trusted upstream proxy. The incoming X-Forwarded-For
+//     chain is parsed from right to left to locate the first untrusted client IP.
 func ResolveClientIP(r *http.Request, checker *TrustedProxyChecker) string {
 	if r == nil {
 		return "0.0.0.0"
@@ -127,23 +131,52 @@ func ResolveClientIP(r *http.Request, checker *TrustedProxyChecker) string {
 	}
 
 	parts := strings.Split(forwarded, ",")
+	if checker.trustAll {
+		for i := 0; i < len(parts); i++ {
+			if ip := parseForwardedIP(parts[i]); ip != "" {
+				return ip
+			}
+		}
+		return peerIP
+	}
+
 	for i := len(parts) - 1; i >= 0; i-- {
 		candidate := strings.TrimSpace(parts[i])
 		if candidate == "" {
 			continue
 		}
 		// If we encounter a non-trusted IP while scanning from right, this is the client
-		if checker.trustAll || !checker.IsTrusted(candidate) {
+		if !checker.IsTrusted(candidate) {
+			if parsed := parseForwardedIP(candidate); parsed != "" {
+				return parsed
+			}
 			return candidate
 		}
 	}
 
-	// All IPs in the chain were trusted proxies; return leftmost as original client
-	first := strings.TrimSpace(parts[0])
-	if first != "" {
-		return first
+	// All IPs in the chain were trusted proxies; return leftmost valid IP as original client
+	for i := 0; i < len(parts); i++ {
+		if ip := parseForwardedIP(parts[i]); ip != "" {
+			return ip
+		}
 	}
 	return peerIP
+}
+
+func parseForwardedIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+		s = host
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 // ClientIPMiddleware determines the authentic client IP using checker and attaches it to the request context.

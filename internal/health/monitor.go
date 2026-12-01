@@ -129,6 +129,12 @@ func (m *Monitor) Start() {
 
 // Stop terminates the background monitor loop and cancels all ongoing health-check requests.
 func (m *Monitor) Stop() {
+	m.StopWithContext(context.Background())
+}
+
+// StopWithContext terminates the background monitor loop, cancels active probes,
+// and waits for completion bounded by ctx.
+func (m *Monitor) StopWithContext(ctx context.Context) {
 	m.mu.Lock()
 	if !m.running {
 		m.mu.Unlock()
@@ -140,7 +146,21 @@ func (m *Monitor) Stop() {
 	}
 	m.mu.Unlock()
 
-	m.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		select {
+		case <-done:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
 	if m.client != nil {
 		m.client.CloseIdleConnections()
 	}

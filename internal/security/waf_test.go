@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -440,3 +442,100 @@ func TestWAF_LargeStreamingBodyIntegrity(t *testing.T) {
 	}
 }
 
+type failingBodyReader struct {
+	chunks [][]byte
+	idx    int
+	err    error
+	closed atomic.Bool
+}
+
+func (f *failingBodyReader) Read(p []byte) (int, error) {
+	if f.idx < len(f.chunks) {
+		n := copy(p, f.chunks[f.idx])
+		f.chunks[f.idx] = f.chunks[f.idx][n:]
+		if len(f.chunks[f.idx]) == 0 {
+			f.idx++
+		}
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func (f *failingBodyReader) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func TestWAF_BodyReadErrorRestorationAndFailure(t *testing.T) {
+	audit := NewAuditLogger(10, nil)
+	waf := NewWAF(DefaultWAFConfig(), audit)
+	readErr := errors.New("simulated mid-body read error")
+
+	t.Run("partial benign body followed by read error fails closed with 400 and preserves bytes", func(t *testing.T) {
+		downstreamCalled := false
+		handler := waf.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			downstreamCalled = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		fb := &failingBodyReader{chunks: [][]byte{[]byte("hello-partial")}, err: readErr}
+		req := httptest.NewRequest(http.MethodPost, "/submit", fb)
+		req.Header.Set("Content-Type", "text/plain")
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on body read error, got %d", rec.Code)
+		}
+		if downstreamCalled {
+			t.Fatalf("downstream handler must not be called on body read error")
+		}
+		restored, rErr := io.ReadAll(req.Body)
+		if string(restored) != "hello-partial" || !errors.Is(rErr, readErr) {
+			t.Fatalf("expected restored bytes 'hello-partial' + readErr, got %q err=%v", string(restored), rErr)
+		}
+		_ = req.Body.Close()
+		if !fb.closed.Load() {
+			t.Fatalf("expected underlying Close() to be preserved")
+		}
+	})
+
+	t.Run("partial malicious body followed by read error still blocked with 403", func(t *testing.T) {
+		handler := waf.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		fb := &failingBodyReader{chunks: [][]byte{[]byte("q=UNION SELECT 1")}, err: readErr}
+		req := httptest.NewRequest(http.MethodPost, "/submit", fb)
+		req.Header.Set("Content-Type", "text/plain")
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 WAF block on malicious partial chunk, got %d", rec.Code)
+		}
+	})
+
+	t.Run("read error before any bytes fails closed with 400 and preserves Close", func(t *testing.T) {
+		handler := waf.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		fb := &failingBodyReader{err: readErr}
+		req := httptest.NewRequest(http.MethodPost, "/submit", fb)
+		req.Header.Set("Content-Type", "text/plain")
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on immediate read error, got %d", rec.Code)
+		}
+		_ = req.Body.Close()
+		if !fb.closed.Load() {
+			t.Fatalf("expected underlying Close() to be preserved")
+		}
+	})
+}
