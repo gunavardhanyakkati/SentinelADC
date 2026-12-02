@@ -8,7 +8,8 @@
 flowchart LR
   REQ["HTTP/HTTPS Request"] --> REDIR["TLSRedirect (HTTP)"]
   REDIR --> OBS["PanicRecovery -> Timer -> ClientIP -> RequestID -> Logger"]
-  OBS --> TEL["MetricsMiddleware -> AnalyticsCollector"]
+  OBS --> SECCORS["SecurityHeaders -> CORS"]
+  SECCORS --> TEL["MetricsMiddleware -> AnalyticsCollector"]
   TEL --> SEC["IPBlocklist -> HeaderValidator -> RateLimiter -> AnomalyDetector -> WAF"]
   SEC -->|"GET /metrics"| PROM["Prometheus /metrics"]
   SEC -->|"/api/*"| API["Admin / Status / Health / Cache / Analytics APIs"]
@@ -76,4 +77,35 @@ sequenceDiagram
   COL-->>SIG: Flushed (unflushed counted as Dropped)
   SIG->>WRK: StopWithContext (AnalyticsWorker, HealthMonitor, AnomalyDetector)
   SIG->>DB: Close MongoDB, RateLimiter, CacheStore, TransportPool
+```
+
+---
+
+## 5. Idempotency-Aware Retry & Deduplication Flow
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant GW as SentinelADC Proxy + Retry Engine
+  participant RD as Redis Idempotency Store (Lua + Fencing)
+  participant B1 as Backend A (Opted-In)
+  participant B2 as Backend B (Opted-In)
+
+  C->>GW: POST /v1/payments (Idempotency-Key: k1)
+  GW->>RD: Acquire(scopedKey, fingerprint, owner, leaseTTL)
+  alt Replay (COMPLETED)
+    RD-->>GW: OutcomeReplay (status, filtered headers, body)
+    GW-->>C: Stored response (X-Idempotency-Replay: true)
+  else Conflict (different fingerprint)
+    RD-->>GW: OutcomeConflict
+    GW-->>C: 409 Conflict (idempotency_key_conflict)
+  else Acquired (IN_PROGRESS, owner+version)
+    GW->>B1: POST /v1/payments (Idempotency-Key: k1)
+    B1--xGW: Ambiguous crash / 502 / 503 / 504
+    GW->>GW: Release B1, exclude B1, backoff jitter
+    GW->>B2: Retry POST /v1/payments (Idempotency-Key: k1)
+    B2-->>GW: 201 Created (atomically deduplicated)
+    GW->>RD: Complete(owner, version, 201, headers, body)
+    GW-->>C: 201 Created
+  end
 ```

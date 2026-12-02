@@ -13,12 +13,12 @@ var (
 
 // Result represents the outcome of an evaluated rate-limit decision.
 type Result struct {
-	Allowed      bool          `json:"allowed"`
-	Limit        int           `json:"limit"`
-	Remaining    int           `json:"remaining"`
-	RetryAfter   time.Duration `json:"retryAfter"`
-	ResetAt      time.Time     `json:"resetAt"`
-	IsFallback   bool          `json:"isFallback"`
+	Allowed    bool          `json:"allowed"`
+	Limit      int           `json:"limit"`
+	Remaining  int           `json:"remaining"`
+	RetryAfter time.Duration `json:"retryAfter"`
+	ResetAt    time.Time     `json:"resetAt"`
+	IsFallback bool          `json:"isFallback"`
 }
 
 // Penalty represents a temporary rate-limit restriction applied to a specific IP.

@@ -10,10 +10,10 @@ import (
 )
 
 var (
-	ErrBreakerOpen        = errors.New("circuit breaker is open")
-	ErrHalfOpenMaxProbes  = errors.New("circuit breaker in half-open state already has maximum probes active")
-	ErrBreakerDisabled    = errors.New("circuit breaker is disabled")
-	ErrBackendNotFound    = errors.New("backend not found in circuit breaker manager")
+	ErrBreakerOpen       = errors.New("circuit breaker is open")
+	ErrHalfOpenMaxProbes = errors.New("circuit breaker in half-open state already has maximum probes active")
+	ErrBreakerDisabled   = errors.New("circuit breaker is disabled")
+	ErrBackendNotFound   = errors.New("backend not found in circuit breaker manager")
 )
 
 // Config defines thresholds and timings for circuit breaker operation.

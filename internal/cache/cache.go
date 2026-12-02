@@ -130,13 +130,13 @@ type StatsSnapshot struct {
 
 // Stats tracks atomic cache observability counters.
 type Stats struct {
-	hits            atomic.Int64
-	misses          atomic.Int64
-	bypasses        atomic.Int64
-	evictions       atomic.Int64
-	errors          atomic.Int64
-	totalHitNs      atomic.Int64
-	totalMissNs     atomic.Int64
+	hits        atomic.Int64
+	misses      atomic.Int64
+	bypasses    atomic.Int64
+	evictions   atomic.Int64
+	errors      atomic.Int64
+	totalHitNs  atomic.Int64
+	totalMissNs atomic.Int64
 }
 
 func (s *Stats) RecordHit(d time.Duration) {
@@ -270,10 +270,10 @@ func BuildRequestKey(prefix string, r *http.Request) RequestKey {
 
 // RequestPolicy describes how an incoming request interacts with the cache.
 type RequestPolicy struct {
-	Eligible     bool // True if method & headers allow caching at all
-	BypassRead   bool // True if cached entries must NOT be served (e.g. Cache-Control: no-cache)
-	BypassWrite  bool // True if response must NOT be stored (e.g. Cache-Control: no-store)
-	IsHead       bool
+	Eligible    bool // True if method & headers allow caching at all
+	BypassRead  bool // True if cached entries must NOT be served (e.g. Cache-Control: no-cache)
+	BypassWrite bool // True if response must NOT be stored (e.g. Cache-Control: no-store)
+	IsHead      bool
 }
 
 // EvaluateRequestPolicy determines whether an incoming HTTP request is eligible for caching.

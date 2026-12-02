@@ -24,6 +24,7 @@ import (
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/cache"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/config"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/health"
+	"github.com/gunavardhanyakkati/sentinel-adc/internal/idempotency"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/metrics"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/observability"
 	"github.com/gunavardhanyakkati/sentinel-adc/internal/proxy"
@@ -101,6 +102,7 @@ type App struct {
 	Resilience         *resilience.Manager
 	TransportPool      *proxy.TransportPool
 	ProxyHandler       *proxy.Handler
+	IdempotencyManager *idempotency.Manager
 	AuditLogger        *security.AuditLogger
 	IPBlocklist        *security.IPBlocklist
 	HeaderValidator    *security.HeaderValidator
@@ -233,8 +235,10 @@ func NewApp(cfg config.Config, logger *slog.Logger) (*App, error) {
 	metricsStore := metrics.NewStore(pool, metrics.DefaultWindow, metrics.DefaultHistoryLimit, time.Now)
 	metricsExporter := metrics.NewExporter(pool, metricsStore, cacheStore, auditLogger, analyticsCollector.Dropped)
 	metricsHandler := metrics.NewHandler(metricsStore, metricsExporter, time.Now)
+	statusHandler := NewStatusHandler(pool, routingEngine, metricsStore, time.Now(), time.Now)
 
 	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/status", statusHandler.HandleGetStatus)
 	apiMux.HandleFunc("GET /api/status/ping", PingHandler)
 	backendHandler.RegisterRoutes(apiMux)
 	adminHandler.RegisterRoutes(apiMux)
@@ -260,12 +264,53 @@ func NewApp(cfg config.Config, logger *slog.Logger) (*App, error) {
 		apiMux.ServeHTTP(w, r)
 	})
 
-	transportPool := proxy.NewTransportPool(proxy.DefaultConfig())
-	proxyHandler := proxy.NewHandler(routingEngine, transportPool, logger, proxy.DefaultConfig(), resilienceManager)
+	proxyCfg := proxy.DefaultConfig()
+	proxyCfg.RetryEnabled = cfg.Proxy.RetryEnabled
+	proxyCfg.MaxRetries = cfg.Proxy.MaxRetries
+	proxyCfg.RetryBaseDelay = cfg.Proxy.RetryBaseDelay
+	proxyCfg.RetryMaxDelay = cfg.Proxy.RetryMaxDelay
+	proxyCfg.RetryMethods = cfg.Proxy.RetryMethods
+
+	transportPool := proxy.NewTransportPool(proxyCfg)
+	proxyHandler := proxy.NewHandler(routingEngine, transportPool, logger, proxyCfg, resilienceManager)
 	proxyHandler.SetTransactionObserver(func(backendID string, statusCode int, duration time.Duration, isError bool) {
 		metricsStore.RecordTransaction(backendID, duration, isError)
 		metricsExporter.RecordBackendTransaction(backendID, statusCode, duration, isError)
 	})
+
+	var idempManager *idempotency.Manager
+	if cfg.Idempotency.Enabled {
+		for _, bid := range cfg.Idempotency.SupportedBackendIDs {
+			if b, err := pool.Get(bid); err == nil && b != nil {
+				b.SetIdempotencySupported(true)
+			}
+		}
+		var idempStore idempotency.Store
+		if cfg.Redis.Host != "offline" && cfg.Redis.Host != "" && rateLimiter != nil && rateLimiter.Client() != nil {
+			idempStore = idempotency.NewRedisStore(rateLimiter.Client(), nil)
+		}
+		if idempStore == nil && !cfg.Idempotency.FailClosed {
+			idempStore = idempotency.NewMemoryStore(10000, time.Now)
+		}
+		idempCfg := idempotency.DefaultConfig()
+		idempCfg.Enabled = cfg.Idempotency.Enabled
+		idempCfg.HeaderName = cfg.Idempotency.HeaderName
+		idempCfg.TTL = cfg.Idempotency.TTL
+		idempCfg.LeaseDuration = cfg.Idempotency.LeaseDuration
+		idempCfg.MaxKeyLength = cfg.Idempotency.MaxKeyLength
+		idempCfg.MaxResponseBytes = cfg.Idempotency.MaxResponseBytes
+		idempCfg.MaxRequestBytes = cfg.Idempotency.MaxRequestBytes
+		idempCfg.InProgressWait = cfg.Idempotency.InProgressWait
+		idempCfg.RetryEnabled = cfg.Idempotency.RetryEnabled
+		idempCfg.FailClosed = cfg.Idempotency.FailClosed
+		idempCfg.KeyPrefix = cfg.Idempotency.KeyPrefix
+		idempCfg.SupportedRoutes = cfg.Idempotency.SupportedRoutes
+		idempCfg.SupportedBackendIDs = cfg.Idempotency.SupportedBackendIDs
+		idempCfg.UnauthScopeMode = cfg.Idempotency.UnauthScopeMode
+
+		idempManager = idempotency.NewManager(idempCfg, idempStore, metricsExporter, logger)
+		proxyHandler.SetIdempotencyManager(idempManager, metricsExporter)
+	}
 	cachedProxyHandler := cache.Middleware(cacheStore, cache.MiddlewareOptions{
 		KeyPrefix:    cfg.Cache.KeyPrefix,
 		MaxTTL:       cfg.Cache.TTL,
@@ -296,6 +341,8 @@ func NewApp(cfg config.Config, logger *slog.Logger) (*App, error) {
 		observability.ClientIPMiddleware(trustedChecker),
 		observability.RequestIDMiddleware(),
 		observability.RequestLoggerMiddleware(logger),
+		observability.SecurityHeadersMiddleware(cfg.SecurityHeaders),
+		observability.CORSMiddleware(cfg.CORS),
 		metricsExporter.Middleware(),
 		analyticsCollector.Middleware(),
 	}
@@ -328,6 +375,7 @@ func NewApp(cfg config.Config, logger *slog.Logger) (*App, error) {
 		Resilience:         resilienceManager,
 		TransportPool:      transportPool,
 		ProxyHandler:       proxyHandler,
+		IdempotencyManager: idempManager,
 		AuditLogger:        auditLogger,
 		IPBlocklist:        ipBlocklist,
 		HeaderValidator:    headerValidator,

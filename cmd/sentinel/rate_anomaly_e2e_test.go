@@ -334,7 +334,7 @@ func BenchmarkMemoryStore_Allow(b *testing.B) {
 
 func BenchmarkAnomalyDetector_Record(b *testing.B) {
 	cfg := config.AnomalyConfig{
-		Enabled:        true,
+		Enabled:       true,
 		MaxTrackedIPs: 10000,
 	}
 	d := anomaly.NewDetector(cfg, nil, nil, nil, time.Now)

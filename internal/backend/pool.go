@@ -98,11 +98,11 @@ func (p *Pool) Get(id string) (*Backend, error) {
 // Remove removes a backend from the pool by ID.
 //
 // Concurrency & Removal Semantics:
-// 1. Backend is immediately flagged with b.MarkRemoved() under lock.
-//    Any caller holding a stale reference from RoutableBackends() will receive
-//    ErrBackendRemoved upon calling TryAcquireForRouting().
-// 2. Any active drain timer in DrainManager is cancelled and purged.
-// 3. Existing in-flight connections on the backend are NOT aborted; they release independently.
+//  1. Backend is immediately flagged with b.MarkRemoved() under lock.
+//     Any caller holding a stale reference from RoutableBackends() will receive
+//     ErrBackendRemoved upon calling TryAcquireForRouting().
+//  2. Any active drain timer in DrainManager is cancelled and purged.
+//  3. Existing in-flight connections on the backend are NOT aborted; they release independently.
 func (p *Pool) Remove(id string) (*Backend, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -257,11 +257,11 @@ type DrainResult struct {
 // DrainBackend initiates connection draining on the given backend with a safety timeout.
 //
 // Generation & Cancellation Guarantees:
-// 1. Any existing timer for this backend is cancelled under dm.mu.
-// 2. b.StartDrain() atomically increments b.drainEpoch and sets drainState = DrainDraining.
-// 3. A safety timer is scheduled capturing the exact drainEpoch.
-// 4. When the timer expires, it calls b.CompleteDrain(epoch). If b.drainEpoch != epoch
-//    (due to undrain or a newer drain), the transition is safely ignored.
+//  1. Any existing timer for this backend is cancelled under dm.mu.
+//  2. b.StartDrain() atomically increments b.drainEpoch and sets drainState = DrainDraining.
+//  3. A safety timer is scheduled capturing the exact drainEpoch.
+//  4. When the timer expires, it calls b.CompleteDrain(epoch). If b.drainEpoch != epoch
+//     (due to undrain or a newer drain), the transition is safely ignored.
 func (dm *DrainManager) DrainBackend(id string, timeoutSec int) (*DrainResult, error) {
 	b, err := dm.pool.Get(id)
 	if err != nil {

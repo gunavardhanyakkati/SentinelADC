@@ -22,6 +22,8 @@
 | **Stage 10.1** | Security, Proxy, JWT, XFF, `go.mod` & Deadline Hardening | **Completed & Verified** | `internal/security/{waf,jwt}.go`, `internal/proxy/handler.go`, `internal/observability/trusted_proxy.go`, `internal/analytics/worker.go`, `internal/health/monitor.go`, `go.mod` |
 | **Stage 10.2** | Shutdown Lifecycle Completion (`StopWithContext` & `App.CloseWithContext`) | **Completed & Verified** | `internal/anomaly/detector.go`, `internal/health/monitor.go`, `cmd/sentinel/main.go`, regression tests |
 | **Docs Audit** | Final Repository-Wide Documentation Audit & Update | **Completed** | `README.md`, `.env.example`, `docs/*.md`, `migration/*.md`, `benchmarks/results/baseline.md`, `dashboard/README.md` |
+| **Feature Parity** | Bounded Idempotent Retries, `GET /api/status`, CORS & Security Headers, Dashboard Compatibility | **Completed & Verified** | `internal/proxy/retry.go`, `cmd/sentinel/status.go`, `internal/observability/{cors,security_headers}.go`, `dashboard/src/App.tsx`, `internal/config/config.go` |
+| **Idempotency** | Idempotency-Aware Retries & Distributed Deduplication (`Idempotency-Key`) | **Completed & Verified** | `internal/idempotency/`, `internal/proxy/handler.go`, `internal/metrics/prometheus.go`, `cmd/sentinel/idempotency_demo_test.go` |
 
 ### Stage 10 / 10.1 / 10.2 Highlights
 - Dual HTTP (`:3000`) and HTTPS (`:8443`, `tls.VersionTLS12` minimum) listeners via `StartServers`, failing fast on missing/invalid certificates.

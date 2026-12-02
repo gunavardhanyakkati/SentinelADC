@@ -29,6 +29,9 @@ services:
       - TLS_KEY_PATH=/app/certs/server.key
       - TLS_REDIRECT=false
       - TLS_ALLOWED_HOSTS=localhost,127.0.0.1
+      - PROXY_RETRY_ENABLED=true
+      - CORS_ORIGIN=http://localhost:5173
+      - SECURITY_HEADERS_ENABLED=true
     volumes:
       - ./certs:/app/certs:ro
     depends_on:

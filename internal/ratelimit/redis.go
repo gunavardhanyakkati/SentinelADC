@@ -217,6 +217,11 @@ func NewDistributedLimiter(
 	return limiter
 }
 
+// Client returns the underlying Redis client (may be nil when offline).
+func (d *DistributedLimiter) Client() *redis.Client {
+	return d.client
+}
+
 // ProbeRedis checks Redis connectivity and ensures the token-bucket Lua script is loaded.
 // If successful, marks Redis as active for distributed rate limiting.
 func (d *DistributedLimiter) ProbeRedis(ctx context.Context) error {

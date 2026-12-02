@@ -7,9 +7,9 @@
 ## Key Capabilities
 
 - **L7 Load Balancing**: Five runtime-switchable strategies — `round-robin`, `weighted-round-robin` (LVS GCD), `least-connections`, `ip-hash` (signed 32-bit parity), and `consistent-hash` (MD5 ring, 40 virtual nodes per weight, atomic snapshot).
-- **Reverse Proxy & Streaming**: Shared `*http.Transport` connection pool (`MaxIdleConns: 1000`, `MaxIdleConnsPerHost: 256`), RFC hop-by-hop stripping, trusted-proxy forwarding header validation, incremental `io.Copy` + `Flush()` streaming, and HTTP trailer propagation.
+- **Reverse Proxy, Streaming & Idempotency-Aware Retries**: Shared `*http.Transport` connection pool (`MaxIdleConns: 1000`, `MaxIdleConnsPerHost: 256`), RFC hop-by-hop stripping, trusted-proxy forwarding header validation, bounded idempotent retries (`GET`/`HEAD`/`OPTIONS`, up to 2 retries with exponential backoff + full jitter and failed-backend exclusion), distributed `Idempotency-Key` deduplication & replay (`internal/idempotency/` with Redis Lua + fencing tokens, supporting safe retries of opted-in non-idempotent routes/backends), incremental `io.Copy` + `Flush()` streaming, and HTTP trailer propagation.
 - **Health, Resilience & Draining**: Active HTTP health prober (20-sample sliding window), per-backend `CLOSED` / `OPEN` / `HALF_OPEN` circuit breakers, and epoch-guarded graceful connection draining (`AdminState`, `DrainState`, `HealthState`, `CircuitState` owned independently).
-- **Security Pipeline**: IP/CIDR blocklist with TTL, host/scanner header validation, signature-based WAF (SQLi/XSS with bounded body & gzip inspection), HS256 JWT authentication, and admin role enforcement.
+- **Security Pipeline, CORS & Headers**: Configurable CORS preflight/origin enforcement and security response headers (`nosniff`, `X-Frame-Options`, `Referrer-Policy`, CSP, `Permissions-Policy`, TLS-gated HSTS), IP/CIDR blocklist with TTL, host/scanner header validation, signature-based WAF (SQLi/XSS with bounded body & gzip inspection), HS256 JWT authentication, and admin role enforcement.
 - **Distributed Rate Limiting & Anomaly Detection**: Exact-rational token bucket (Redis atomic Lua script with 32-shard in-memory fallback) and EWMA/Z-score statistical anomaly detector.
 - **HTTP Response Caching**: Redis-backed shared cache with bounded in-memory LRU fallback, `Vary` variant verification, `Cache-Control` / `Expires` / `Set-Cookie` / `HEAD` semantics, `singleflight` stampede protection, and bounded streaming capture.
 - **Observability & Analytics**: Dedicated Prometheus `/metrics` registry (`prometheus/client_golang`), sliding-window backend performance scoring (`/api/metrics`), and bounded non-blocking MongoDB analytics with 1-minute idempotent rollups (`/api/analytics/*`).
@@ -160,7 +160,6 @@ See [docs/BENCHMARK_COMPARISON.md](docs/BENCHMARK_COMPARISON.md) for measured nu
 ## Known Limitations
 
 - **WebSocket / HTTP Upgrade**: Explicitly unsupported; `Upgrade` headers are stripped as hop-by-hop.
-- **Retry Policy in Go**: Unlike the legacy Node.js proxy, the Go proxy does not perform automatic upstream retries on failed requests (circuit breakers, active health checks, and draining isolate unhealthy backends instead).
 - **WAF**: Signature-based regex inspection (SQLi/XSS) with bounded body/gzip inspection (`WAF_MAX_BODY_BYTES`, default 64 KB); payloads beyond the inspection limit may pass.
 - **Process-Local Fallbacks & State**: When Redis or MongoDB is offline, rate-limit, cache, and analytics fallbacks are instance-local (not distributed or durable). IP blocklist, audit ring, and JWT revocation (not implemented) are also process-local.
 - **HTTP Caching**: Conditional revalidation (`ETag` / `If-None-Match` / `304`) is not implemented; `Cache-Control: no-cache` responses are neither stored nor served.

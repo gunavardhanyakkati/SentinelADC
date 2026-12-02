@@ -20,21 +20,21 @@ var (
 
 // BlockEntry represents a single blocked target (IP or CIDR).
 type BlockEntry struct {
-	Original  string     `json:"original"`
-	IsCIDR    bool       `json:"isCidr"`
-	Addr      netip.Addr `json:"-"`
+	Original  string       `json:"original"`
+	IsCIDR    bool         `json:"isCidr"`
+	Addr      netip.Addr   `json:"-"`
 	Prefix    netip.Prefix `json:"-"`
-	Reason    string     `json:"reason,omitempty"`
-	CreatedAt time.Time  `json:"createdAt"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	Reason    string       `json:"reason,omitempty"`
+	CreatedAt time.Time    `json:"createdAt"`
+	ExpiresAt *time.Time   `json:"expiresAt,omitempty"`
 }
 
 // IPBlocklist maintains an in-memory, thread-safe collection of blocked IPs and CIDR ranges.
 type IPBlocklist struct {
-	mu     sync.RWMutex
-	addrs  map[netip.Addr]BlockEntry
-	cidrs  []BlockEntry
-	audit  *AuditLogger
+	mu    sync.RWMutex
+	addrs map[netip.Addr]BlockEntry
+	cidrs []BlockEntry
+	audit *AuditLogger
 }
 
 // NewIPBlocklist initializes an empty IPBlocklist.

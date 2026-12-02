@@ -27,6 +27,17 @@ type Exporter struct {
 	backendRequestsTotal *prometheus.CounterVec
 	backendLatency       *prometheus.HistogramVec
 	backendErrorsTotal   *prometheus.CounterVec
+
+	idempRequestsTotal            prometheus.Counter
+	idempRecordsCreatedTotal      prometheus.Counter
+	idempReplaysTotal             prometheus.Counter
+	idempInProgressDuplicates     prometheus.Counter
+	idempConflictsTotal           prometheus.Counter
+	idempAcquisitionFailuresTotal prometheus.Counter
+	idempRedisErrorsTotal         prometheus.Counter
+	idempRetriesTotal             prometheus.Counter
+	idempRetriesPreventedTotal    prometheus.Counter
+	idempOversizedResponsesTotal  prometheus.Counter
 }
 
 // NewExporter initializes a dedicated Prometheus Registry and registers all SentinelADC metrics.
@@ -78,6 +89,46 @@ func NewExporter(
 			},
 			[]string{"backend_id"},
 		),
+		idempRequestsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_requests_total",
+			Help: "Total requests received carrying an Idempotency-Key.",
+		}),
+		idempRecordsCreatedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_records_created_total",
+			Help: "Total new idempotency ownership records created.",
+		}),
+		idempReplaysTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_replays_total",
+			Help: "Total completed responses replayed from idempotency store.",
+		}),
+		idempInProgressDuplicates: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_in_progress_duplicates_total",
+			Help: "Total duplicate requests encountering an in-progress idempotency operation.",
+		}),
+		idempConflictsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_conflicts_total",
+			Help: "Total idempotency fingerprint conflicts (409 Conflict).",
+		}),
+		idempAcquisitionFailuresTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_acquisition_failures_total",
+			Help: "Total idempotency ownership acquisition failures.",
+		}),
+		idempRedisErrorsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_redis_errors_total",
+			Help: "Total Redis errors encountered by the idempotency store.",
+		}),
+		idempRetriesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_retries_total",
+			Help: "Total idempotency-aware upstream retry attempts executed.",
+		}),
+		idempRetriesPreventedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_unsafe_retries_prevented_total",
+			Help: "Total unsafe non-idempotent retries prevented.",
+		}),
+		idempOversizedResponsesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sentinel_idempotency_oversized_responses_total",
+			Help: "Total responses exceeding the idempotency replay size cap.",
+		}),
 	}
 
 	reg.MustRegister(
@@ -86,6 +137,16 @@ func NewExporter(
 		e.backendRequestsTotal,
 		e.backendLatency,
 		e.backendErrorsTotal,
+		e.idempRequestsTotal,
+		e.idempRecordsCreatedTotal,
+		e.idempReplaysTotal,
+		e.idempInProgressDuplicates,
+		e.idempConflictsTotal,
+		e.idempAcquisitionFailuresTotal,
+		e.idempRedisErrorsTotal,
+		e.idempRetriesTotal,
+		e.idempRetriesPreventedTotal,
+		e.idempOversizedResponsesTotal,
 		&liveStateCollector{
 			pool:               pool,
 			store:              store,
@@ -126,6 +187,17 @@ func (e *Exporter) RecordBackendTransaction(backendID string, statusCode int, du
 		e.backendErrorsTotal.WithLabelValues(backendID).Inc()
 	}
 }
+
+func (e *Exporter) IncIdempotencyRequest()             { e.idempRequestsTotal.Inc() }
+func (e *Exporter) IncIdempotencyRecordCreated()       { e.idempRecordsCreatedTotal.Inc() }
+func (e *Exporter) IncIdempotencyReplay()              { e.idempReplaysTotal.Inc() }
+func (e *Exporter) IncIdempotencyInProgressDuplicate() { e.idempInProgressDuplicates.Inc() }
+func (e *Exporter) IncIdempotencyConflict()            { e.idempConflictsTotal.Inc() }
+func (e *Exporter) IncIdempotencyAcquisitionFailure()  { e.idempAcquisitionFailuresTotal.Inc() }
+func (e *Exporter) IncIdempotencyRedisError()          { e.idempRedisErrorsTotal.Inc() }
+func (e *Exporter) IncIdempotencyRetry()               { e.idempRetriesTotal.Inc() }
+func (e *Exporter) IncIdempotencyRetryPrevented()      { e.idempRetriesPreventedTotal.Inc() }
+func (e *Exporter) IncIdempotencyOversizedResponse()   { e.idempOversizedResponsesTotal.Inc() }
 
 // Middleware instruments every HTTP request exactly once for Prometheus HTTP metrics
 // without affecting proxy response streaming or error handling.

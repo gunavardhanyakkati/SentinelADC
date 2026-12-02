@@ -311,4 +311,3 @@ func TestIPBlocklist_ConcurrentTTLExpiration(t *testing.T) {
 		t.Errorf("expected 0 active blocked entries after concurrent cleanup, got %d", len(bl.GetBlockedList()))
 	}
 }
-

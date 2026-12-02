@@ -133,17 +133,70 @@ type MongoConfig struct {
 	ConnectTimeout  time.Duration
 }
 
+// ProxyConfig holds reverse proxy retry parameters.
+type ProxyConfig struct {
+	RetryEnabled   bool
+	MaxRetries     int
+	RetryBaseDelay time.Duration
+	RetryMaxDelay  time.Duration
+	RetryMethods   []string
+}
+
+// CORSConfig holds Cross-Origin Resource Sharing middleware parameters.
+type CORSConfig struct {
+	Enabled          bool
+	AllowedOrigins   []string
+	AllowedMethods   []string
+	AllowedHeaders   []string
+	ExposedHeaders   []string
+	AllowCredentials bool
+	MaxAge           int
+}
+
+// SecurityHeadersConfig holds HTTP security response header parameters.
+type SecurityHeadersConfig struct {
+	Enabled               bool
+	ContentSecurityPolicy string
+	FrameOptions          string
+	ReferrerPolicy        string
+	PermissionsPolicy     string
+	HSTSEnabled           bool
+	HSTSMaxAge            int
+}
+
+// IdempotencyConfig holds distributed Idempotency-Key deduplication and retry settings.
+type IdempotencyConfig struct {
+	Enabled             bool
+	HeaderName          string
+	TTL                 time.Duration
+	LeaseDuration       time.Duration
+	MaxKeyLength        int
+	MaxResponseBytes    int64
+	MaxRequestBytes     int64
+	InProgressWait      time.Duration
+	RetryEnabled        bool
+	FailClosed          bool
+	KeyPrefix           string
+	SupportedRoutes     []string
+	SupportedBackendIDs []string
+	UnauthScopeMode     string
+}
+
 // Config represents the complete, validated SentinelADC configuration.
 type Config struct {
-	Server   ServerConfig
-	TLS      TLSConfig
-	Logging  LoggingConfig
-	Backends []string
-	Health   HealthConfig
-	Security SecurityConfig
-	Redis    RedisConfig
-	Cache    CacheConfig
-	Mongo    MongoConfig
+	Server          ServerConfig
+	TLS             TLSConfig
+	Logging         LoggingConfig
+	Backends        []string
+	Health          HealthConfig
+	Proxy           ProxyConfig
+	Idempotency     IdempotencyConfig
+	CORS            CORSConfig
+	SecurityHeaders SecurityHeadersConfig
+	Security        SecurityConfig
+	Redis           RedisConfig
+	Cache           CacheConfig
+	Mongo           MongoConfig
 }
 
 // DefaultConfig returns safe development defaults.
@@ -176,6 +229,45 @@ func DefaultConfig() Config {
 			Path:               "/health",
 			UnhealthyThreshold: 3,
 			HealthyThreshold:   2,
+		},
+		Proxy: ProxyConfig{
+			RetryEnabled:   true,
+			MaxRetries:     2,
+			RetryBaseDelay: 50 * time.Millisecond,
+			RetryMaxDelay:  500 * time.Millisecond,
+			RetryMethods:   []string{"GET", "HEAD", "OPTIONS"},
+		},
+		Idempotency: IdempotencyConfig{
+			Enabled:          true,
+			HeaderName:       "Idempotency-Key",
+			TTL:              24 * time.Hour,
+			LeaseDuration:    30 * time.Second,
+			MaxKeyLength:     128,
+			MaxResponseBytes: 1024 * 1024, // 1 MiB
+			MaxRequestBytes:  1024 * 1024, // 1 MiB
+			InProgressWait:   2 * time.Second,
+			RetryEnabled:     true,
+			FailClosed:       true,
+			KeyPrefix:        "sentinel:idempotency:",
+			UnauthScopeMode:  "client-ip",
+		},
+		CORS: CORSConfig{
+			Enabled:          true,
+			AllowedOrigins:   []string{"http://localhost:5173"},
+			AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
+			AllowedHeaders:   []string{"Content-Type", "Authorization", "X-Request-ID", "X-Correlation-ID"},
+			ExposedHeaders:   []string{"X-Response-Time", "X-Request-ID", "X-Correlation-ID", "X-Backend-ID", "X-LB-Algorithm", "X-LB-Reason", "X-Cache"},
+			AllowCredentials: true,
+			MaxAge:           600,
+		},
+		SecurityHeaders: SecurityHeadersConfig{
+			Enabled:               true,
+			ContentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+			FrameOptions:          "DENY",
+			ReferrerPolicy:        "strict-origin-when-cross-origin",
+			PermissionsPolicy:     "geolocation=(), microphone=(), camera=()",
+			HSTSEnabled:           false,
+			HSTSMaxAge:            31536000,
 		},
 		Security: SecurityConfig{
 			JWTSecret:               "", // Must be provided or uses safe dev fallback when Env is development
@@ -677,6 +769,241 @@ func LoadWithLookup(lookup LookupEnvFunc) (Config, error) {
 		cfg.Mongo.ShutdownTimeout = time.Duration(ms) * time.Millisecond
 	}
 
+	// Proxy Retry
+	if val, ok := lookup("PROXY_RETRY_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid PROXY_RETRY_ENABLED %q: %w", val, err)
+		}
+		cfg.Proxy.RetryEnabled = b
+	}
+	if val, ok := lookup("PROXY_MAX_RETRIES"); ok && val != "" {
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid PROXY_MAX_RETRIES %q: %w", val, err)
+		}
+		cfg.Proxy.MaxRetries = n
+	}
+	if val, ok := lookup("PROXY_RETRY_BASE_DELAY_MS"); ok && val != "" {
+		ms, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid PROXY_RETRY_BASE_DELAY_MS %q: %w", val, err)
+		}
+		cfg.Proxy.RetryBaseDelay = time.Duration(ms) * time.Millisecond
+	}
+	if val, ok := lookup("PROXY_RETRY_MAX_DELAY_MS"); ok && val != "" {
+		ms, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid PROXY_RETRY_MAX_DELAY_MS %q: %w", val, err)
+		}
+		cfg.Proxy.RetryMaxDelay = time.Duration(ms) * time.Millisecond
+	}
+	if val, ok := lookup("PROXY_RETRY_METHODS"); ok && val != "" {
+		raw := strings.Split(val, ",")
+		var methods []string
+		for _, m := range raw {
+			trimmed := strings.ToUpper(strings.TrimSpace(m))
+			if trimmed != "" {
+				methods = append(methods, trimmed)
+			}
+		}
+		cfg.Proxy.RetryMethods = methods
+	}
+
+	// CORS
+	if val, ok := lookup("CORS_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid CORS_ENABLED %q: %w", val, err)
+		}
+		cfg.CORS.Enabled = b
+	}
+	if val, ok := lookup("CORS_ORIGIN"); ok {
+		if strings.TrimSpace(val) == "" {
+			cfg.CORS.AllowedOrigins = nil
+		} else {
+			raw := strings.Split(val, ",")
+			var origins []string
+			for _, o := range raw {
+				trimmed := strings.TrimSpace(o)
+				if trimmed != "" {
+					origins = append(origins, trimmed)
+				}
+			}
+			cfg.CORS.AllowedOrigins = origins
+		}
+	}
+	if val, ok := lookup("CORS_ALLOWED_METHODS"); ok && val != "" {
+		raw := strings.Split(val, ",")
+		var methods []string
+		for _, m := range raw {
+			trimmed := strings.ToUpper(strings.TrimSpace(m))
+			if trimmed != "" {
+				methods = append(methods, trimmed)
+			}
+		}
+		cfg.CORS.AllowedMethods = methods
+	}
+	if val, ok := lookup("CORS_ALLOWED_HEADERS"); ok && val != "" {
+		raw := strings.Split(val, ",")
+		var headers []string
+		for _, h := range raw {
+			trimmed := strings.TrimSpace(h)
+			if trimmed != "" {
+				headers = append(headers, trimmed)
+			}
+		}
+		cfg.CORS.AllowedHeaders = headers
+	}
+	if val, ok := lookup("CORS_EXPOSED_HEADERS"); ok && val != "" {
+		raw := strings.Split(val, ",")
+		var headers []string
+		for _, h := range raw {
+			trimmed := strings.TrimSpace(h)
+			if trimmed != "" {
+				headers = append(headers, trimmed)
+			}
+		}
+		cfg.CORS.ExposedHeaders = headers
+	}
+	if val, ok := lookup("CORS_ALLOW_CREDENTIALS"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid CORS_ALLOW_CREDENTIALS %q: %w", val, err)
+		}
+		cfg.CORS.AllowCredentials = b
+	}
+	if val, ok := lookup("CORS_MAX_AGE"); ok && val != "" {
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid CORS_MAX_AGE %q: %w", val, err)
+		}
+		cfg.CORS.MaxAge = n
+	}
+
+	// Security Headers
+	if val, ok := lookup("SECURITY_HEADERS_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SECURITY_HEADERS_ENABLED %q: %w", val, err)
+		}
+		cfg.SecurityHeaders.Enabled = b
+	}
+	if val, ok := lookup("SECURITY_HEADERS_CSP"); ok {
+		cfg.SecurityHeaders.ContentSecurityPolicy = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("SECURITY_HEADERS_FRAME_OPTIONS"); ok {
+		cfg.SecurityHeaders.FrameOptions = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("SECURITY_HEADERS_REFERRER_POLICY"); ok {
+		cfg.SecurityHeaders.ReferrerPolicy = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("SECURITY_HEADERS_PERMISSIONS_POLICY"); ok {
+		cfg.SecurityHeaders.PermissionsPolicy = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("SECURITY_HEADERS_HSTS_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SECURITY_HEADERS_HSTS_ENABLED %q: %w", val, err)
+		}
+		cfg.SecurityHeaders.HSTSEnabled = b
+	}
+	if val, ok := lookup("SECURITY_HEADERS_HSTS_MAX_AGE"); ok && val != "" {
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SECURITY_HEADERS_HSTS_MAX_AGE %q: %w", val, err)
+		}
+		cfg.SecurityHeaders.HSTSMaxAge = n
+	}
+
+	// Idempotency
+	if val, ok := lookup("IDEMPOTENCY_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_ENABLED %q: %w", val, err)
+		}
+		cfg.Idempotency.Enabled = b
+	}
+	if val, ok := lookup("IDEMPOTENCY_HEADER"); ok && strings.TrimSpace(val) != "" {
+		cfg.Idempotency.HeaderName = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("IDEMPOTENCY_TTL_SECONDS"); ok && val != "" {
+		sec, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_TTL_SECONDS %q: %w", val, err)
+		}
+		cfg.Idempotency.TTL = time.Duration(sec) * time.Second
+	}
+	if val, ok := lookup("IDEMPOTENCY_LEASE_MS"); ok && val != "" {
+		ms, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_LEASE_MS %q: %w", val, err)
+		}
+		cfg.Idempotency.LeaseDuration = time.Duration(ms) * time.Millisecond
+	}
+	if val, ok := lookup("IDEMPOTENCY_MAX_KEY_LENGTH"); ok && val != "" {
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_MAX_KEY_LENGTH %q: %w", val, err)
+		}
+		cfg.Idempotency.MaxKeyLength = n
+	}
+	if val, ok := lookup("IDEMPOTENCY_MAX_RESPONSE_BYTES"); ok && val != "" {
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_MAX_RESPONSE_BYTES %q: %w", val, err)
+		}
+		cfg.Idempotency.MaxResponseBytes = n
+	}
+	if val, ok := lookup("IDEMPOTENCY_MAX_REQUEST_BYTES"); ok && val != "" {
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_MAX_REQUEST_BYTES %q: %w", val, err)
+		}
+		cfg.Idempotency.MaxRequestBytes = n
+	}
+	if val, ok := lookup("IDEMPOTENCY_IN_PROGRESS_WAIT_MS"); ok && val != "" {
+		ms, err := strconv.Atoi(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_IN_PROGRESS_WAIT_MS %q: %w", val, err)
+		}
+		cfg.Idempotency.InProgressWait = time.Duration(ms) * time.Millisecond
+	}
+	if val, ok := lookup("IDEMPOTENCY_RETRY_ENABLED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_RETRY_ENABLED %q: %w", val, err)
+		}
+		cfg.Idempotency.RetryEnabled = b
+	}
+	if val, ok := lookup("IDEMPOTENCY_FAIL_CLOSED"); ok && val != "" {
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid IDEMPOTENCY_FAIL_CLOSED %q: %w", val, err)
+		}
+		cfg.Idempotency.FailClosed = b
+	}
+	if val, ok := lookup("IDEMPOTENCY_KEY_PREFIX"); ok && strings.TrimSpace(val) != "" {
+		cfg.Idempotency.KeyPrefix = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("IDEMPOTENCY_SUPPORTED_ROUTES"); ok && strings.TrimSpace(val) != "" {
+		for _, r := range strings.Split(val, ",") {
+			if tr := strings.TrimSpace(r); tr != "" {
+				cfg.Idempotency.SupportedRoutes = append(cfg.Idempotency.SupportedRoutes, tr)
+			}
+		}
+	}
+	if val, ok := lookup("IDEMPOTENCY_SUPPORTED_BACKENDS"); ok && strings.TrimSpace(val) != "" {
+		for _, b := range strings.Split(val, ",") {
+			if tr := strings.TrimSpace(b); tr != "" {
+				cfg.Idempotency.SupportedBackendIDs = append(cfg.Idempotency.SupportedBackendIDs, tr)
+			}
+		}
+	}
+	if val, ok := lookup("IDEMPOTENCY_UNAUTH_SCOPE"); ok && strings.TrimSpace(val) != "" {
+		cfg.Idempotency.UnauthScopeMode = strings.ToLower(strings.TrimSpace(val))
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -861,10 +1188,10 @@ func (c *Config) Validate() error {
 	knownInsecureSecrets := map[string]struct{}{
 		"sentinel-adc-dev-secret-change-in-production": {},
 		"sentinel-adc-secret-change-in-production":     {},
-		"sentinel-stage6-e2e-secret-key-32bytes!!":    {},
-		"secret":                                       {},
-		"changeme":                                     {},
-		"admin":                                        {},
+		"sentinel-stage6-e2e-secret-key-32bytes!!":     {},
+		"secret":   {},
+		"changeme": {},
+		"admin":    {},
 	}
 
 	if c.Server.Env == EnvProduction {
@@ -883,6 +1210,63 @@ func (c *Config) Validate() error {
 	} else if c.Security.JWTSecret == "" {
 		// Explicit safe fallback only in development/test
 		c.Security.JWTSecret = "sentinel-adc-dev-secret-change-in-production"
+	}
+
+	if c.Proxy.MaxRetries < 0 {
+		errs = append(errs, fmt.Sprintf("PROXY_MAX_RETRIES (%d) must be >= 0", c.Proxy.MaxRetries))
+	}
+	if c.Proxy.RetryEnabled {
+		if c.Proxy.RetryBaseDelay <= 0 {
+			errs = append(errs, "PROXY_RETRY_BASE_DELAY_MS must be > 0 when retries are enabled")
+		}
+		if c.Proxy.RetryMaxDelay < c.Proxy.RetryBaseDelay {
+			errs = append(errs, "PROXY_RETRY_MAX_DELAY_MS must be >= PROXY_RETRY_BASE_DELAY_MS")
+		}
+	}
+
+	if c.CORS.MaxAge < 0 {
+		errs = append(errs, fmt.Sprintf("CORS_MAX_AGE (%d) must be >= 0", c.CORS.MaxAge))
+	}
+	if c.CORS.Enabled && c.CORS.AllowCredentials {
+		for _, o := range c.CORS.AllowedOrigins {
+			if strings.TrimSpace(o) == "*" {
+				errs = append(errs, "CORS_ALLOW_CREDENTIALS cannot be true when CORS_ORIGIN includes wildcard '*'")
+				break
+			}
+		}
+	}
+
+	if c.SecurityHeaders.HSTSMaxAge < 0 {
+		errs = append(errs, fmt.Sprintf("SECURITY_HEADERS_HSTS_MAX_AGE (%d) must be >= 0", c.SecurityHeaders.HSTSMaxAge))
+	}
+
+	if c.Idempotency.Enabled {
+		if strings.TrimSpace(c.Idempotency.HeaderName) == "" {
+			errs = append(errs, "IDEMPOTENCY_HEADER cannot be empty")
+		}
+		if c.Idempotency.TTL <= 0 {
+			errs = append(errs, "IDEMPOTENCY_TTL_SECONDS must be > 0")
+		}
+		if c.Idempotency.LeaseDuration <= 0 {
+			errs = append(errs, "IDEMPOTENCY_LEASE_MS must be > 0")
+		}
+		if c.Idempotency.MaxKeyLength <= 0 {
+			errs = append(errs, "IDEMPOTENCY_MAX_KEY_LENGTH must be > 0")
+		}
+		if c.Idempotency.MaxResponseBytes <= 0 {
+			errs = append(errs, "IDEMPOTENCY_MAX_RESPONSE_BYTES must be > 0")
+		}
+		if c.Idempotency.MaxRequestBytes <= 0 {
+			errs = append(errs, "IDEMPOTENCY_MAX_REQUEST_BYTES must be > 0")
+		}
+		if c.Idempotency.InProgressWait < 0 {
+			errs = append(errs, "IDEMPOTENCY_IN_PROGRESS_WAIT_MS must be >= 0")
+		}
+		switch c.Idempotency.UnauthScopeMode {
+		case "client-ip", "global":
+		default:
+			errs = append(errs, fmt.Sprintf("invalid IDEMPOTENCY_UNAUTH_SCOPE %q (allowed: client-ip, global)", c.Idempotency.UnauthScopeMode))
+		}
 	}
 
 	if len(errs) > 0 {

@@ -87,18 +87,18 @@ func remoteIP(r *http.Request) string {
 // origin rewriting, and trace propagation headers.
 //
 // Forwarding Header Trust Policy:
-// - Evaluates checker.IsTrusted(inReq.RemoteAddr) to verify whether the connecting peer is trusted.
-// - If peer is TRUSTED:
-//   Preserves existing `X-Forwarded-For` chains and appends the immediate peer IP.
-//   `X-Real-IP` is set to the authentic client IP resolved via observability.ResolveClientIP.
-//   `X-Forwarded-Proto` preserves incoming proto if present.
-// - If peer is UNTRUSTED (direct edge traffic or unauthorized proxy):
-//   Discard all client-supplied `X-Forwarded-*` headers to prevent IP-spoofing.
-//   `X-Forwarded-For` is initialized with the immediate peer IP.
-//   `X-Real-IP` is set to the immediate peer IP.
-//   `X-Forwarded-Proto` is determined solely by client TLS state ("https" or "http").
-// - `Host`: Set to targetHost matching Node.js `changeOrigin: true` for upstream virtual host routing.
-// - `X-Forwarded-Host`: Preserves original client Host.
+//   - Evaluates checker.IsTrusted(inReq.RemoteAddr) to verify whether the connecting peer is trusted.
+//   - If peer is TRUSTED:
+//     Preserves existing `X-Forwarded-For` chains and appends the immediate peer IP.
+//     `X-Real-IP` is set to the authentic client IP resolved via observability.ResolveClientIP.
+//     `X-Forwarded-Proto` preserves incoming proto if present.
+//   - If peer is UNTRUSTED (direct edge traffic or unauthorized proxy):
+//     Discard all client-supplied `X-Forwarded-*` headers to prevent IP-spoofing.
+//     `X-Forwarded-For` is initialized with the immediate peer IP.
+//     `X-Real-IP` is set to the immediate peer IP.
+//     `X-Forwarded-Proto` is determined solely by client TLS state ("https" or "http").
+//   - `Host`: Set to targetHost matching Node.js `changeOrigin: true` for upstream virtual host routing.
+//   - `X-Forwarded-Host`: Preserves original client Host.
 //
 // Protocol Limitation:
 // WebSocket and HTTP/1.1 Upgrade requests (RFC 6455 / RFC 7230 §6.7) are NOT supported.

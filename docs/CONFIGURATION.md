@@ -112,3 +112,64 @@ All configuration is loaded from environment variables via `config.LoadFromEnv()
 | `ANALYTICS_BATCH_SIZE` | `int` | `100` | No | `> 0`. Max documents per MongoDB `InsertMany` batch. |
 | `ANALYTICS_FLUSH_INTERVAL_MS` | `int` (ms) | `1000` | No | `> 0`. Max interval between batch flushes. |
 | `ANALYTICS_SHUTDOWN_TIMEOUT_MS` | `int` (ms) | `3000` | No | `> 0`. Bounded drain timeout during `App.Close()`. |
+
+---
+
+## Reverse Proxy Retries
+
+| Variable | Type | Default | Required | Constraints / Notes |
+|---|---|---|---|---|
+| `PROXY_RETRY_ENABLED` | `bool` | `true` | No | Enables bounded automatic retries for safe/idempotent methods. |
+| `PROXY_MAX_RETRIES` | `int` | `2` | No | `>= 0`. Max retry attempts after initial try (`2` = 3 total attempts). |
+| `PROXY_RETRY_BASE_DELAY_MS` | `int` (ms) | `50` | No | `> 0` when retries enabled. Base delay for exponential backoff with full jitter. |
+| `PROXY_RETRY_MAX_DELAY_MS` | `int` (ms) | `500` | No | `>= PROXY_RETRY_BASE_DELAY_MS`. Maximum backoff jitter ceiling. |
+| `PROXY_RETRY_METHODS` | `csv` | `GET,HEAD,OPTIONS` | No | HTTP methods eligible for automatic retry; non-idempotent methods require `Idempotency-Key` + explicit opt-in. |
+
+---
+
+## Idempotency-Aware Retries & Deduplication
+
+| Variable | Type | Default | Required | Constraints / Notes |
+|---|---|---|---|---|
+| `IDEMPOTENCY_ENABLED` | `bool` | `true` | No | Enables `Idempotency-Key` handling for `POST`, `PUT`, `PATCH`, `DELETE`. |
+| `IDEMPOTENCY_HEADER` | `string` | `Idempotency-Key` | No | Non-empty request header carrying client idempotency key. |
+| `IDEMPOTENCY_TTL_SECONDS` | `int` (sec) | `86400` | No | `> 0`. Retention TTL for completed/failed idempotency records. |
+| `IDEMPOTENCY_LEASE_MS` | `int` (ms) | `30000` | No | `> 0`. Ownership lease duration for `IN_PROGRESS` records. |
+| `IDEMPOTENCY_MAX_KEY_LENGTH` | `int` | `128` | No | `> 0`. Maximum client key length (printable ASCII without spaces/control chars). |
+| `IDEMPOTENCY_MAX_RESPONSE_BYTES` | `int64` | `1048576` (1 MiB) | No | `> 0`. Max response body size eligible for replay; larger responses are not truncated/replayed. |
+| `IDEMPOTENCY_MAX_REQUEST_BYTES` | `int64` | `1048576` (1 MiB) | No | `> 0`. Max request body size buffered for fingerprinting and safe replay. |
+| `IDEMPOTENCY_IN_PROGRESS_WAIT_MS` | `int` (ms) | `2000` | No | `>= 0`. Bounded wait for concurrent duplicate `IN_PROGRESS` requests. |
+| `IDEMPOTENCY_RETRY_ENABLED` | `bool` | `true` | No | Allows retries of `Idempotency-Key` requests **only** when `PROXY_RETRY_ENABLED=true` and route/backend explicitly supports idempotency. |
+| `IDEMPOTENCY_FAIL_CLOSED` | `bool` | `true` | No | Returns `503` if Redis is unavailable for `Idempotency-Key` requests instead of performing unsafe non-idempotent retries. |
+| `IDEMPOTENCY_KEY_PREFIX` | `string` | `sentinel:idempotency:` | No | Redis key prefix for SHA-256-scoped idempotency hashes. |
+| `IDEMPOTENCY_SUPPORTED_ROUTES` | `csv` | `""` | No | Explicit route prefixes opted in to downstream idempotency cooperation. |
+| `IDEMPOTENCY_SUPPORTED_BACKENDS` | `csv` | `""` | No | Explicit backend IDs (e.g. `backend-1,backend-2`) opted in to downstream idempotency cooperation. |
+| `IDEMPOTENCY_UNAUTH_SCOPE` | `string` | `client-ip` | No | `client-ip` or `global` scope for unauthenticated requests. |
+
+---
+
+## CORS
+
+| Variable | Type | Default | Required | Constraints / Notes |
+|---|---|---|---|---|
+| `CORS_ENABLED` | `bool` | `true` | No | Enables CORS middleware. |
+| `CORS_ORIGIN` | `csv` | `http://localhost:5173` | No | Allowed origins (`*` permitted only when `CORS_ALLOW_CREDENTIALS=false`). |
+| `CORS_ALLOWED_METHODS` | `csv` | `GET,POST,PUT,DELETE,PATCH,OPTIONS` | No | Allowed preflight methods. |
+| `CORS_ALLOWED_HEADERS` | `csv` | `Content-Type,Authorization,X-Request-ID,X-Correlation-ID` | No | Allowed preflight request headers. |
+| `CORS_EXPOSED_HEADERS` | `csv` | `X-Response-Time,X-Request-ID,X-Correlation-ID,X-Backend-ID,X-LB-Algorithm,X-LB-Reason,X-Cache` | No | Response headers exposed to browsers. |
+| `CORS_ALLOW_CREDENTIALS` | `bool` | `true` | No | Rejected by validation if `CORS_ORIGIN` includes `*`. |
+| `CORS_MAX_AGE` | `int` (sec) | `600` | No | `>= 0`. Preflight `Access-Control-Max-Age`. |
+
+---
+
+## Security Response Headers
+
+| Variable | Type | Default | Required | Constraints / Notes |
+|---|---|---|---|---|
+| `SECURITY_HEADERS_ENABLED` | `bool` | `true` | No | Enables defensive security response headers middleware. |
+| `SECURITY_HEADERS_CSP` | `string` | `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'` | No | `Content-Security-Policy` header (omitted if empty). |
+| `SECURITY_HEADERS_FRAME_OPTIONS` | `string` | `DENY` | No | `X-Frame-Options` header. |
+| `SECURITY_HEADERS_REFERRER_POLICY` | `string` | `strict-origin-when-cross-origin` | No | `Referrer-Policy` header. |
+| `SECURITY_HEADERS_PERMISSIONS_POLICY` | `string` | `geolocation=(), microphone=(), camera=()` | No | `Permissions-Policy` header. |
+| `SECURITY_HEADERS_HSTS_ENABLED` | `bool` | `false` | No | Emits `Strict-Transport-Security` **only** when `true` AND `r.TLS != nil`. |
+| `SECURITY_HEADERS_HSTS_MAX_AGE` | `int` (sec) | `31536000` | No | `>= 0`. HSTS max-age in seconds. |

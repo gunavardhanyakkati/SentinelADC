@@ -104,10 +104,8 @@ export default function App() {
   const [invalidatePattern, setInvalidatePattern] = useState('');
   const [customLogs, setCustomLogs] = useState<string[]>([]);
   const [filterQuery, setFilterQuery] = useState('');
+  const [apiError, setApiError] = useState<string | null>(null);
   const terminalEndRef = useRef<HTMLDivElement>(null);
-
-  // Mocks fallback if local gateway is unreachable
-  const enableMockFallback = useRef(true);
 
   // Handle Login Authentication
   const handleLogin = async (e: React.FormEvent) => {
@@ -123,20 +121,13 @@ export default function App() {
         const data = await res.json();
         setToken(data.token);
         localStorage.setItem('sentinel_jwt', data.token);
+        setApiError(null);
         addLogLine('[Auth] Authentication successful. Admin Bearer Token issued.', 'info');
       } else {
-        setLoginError('Invalid username or password. (Hint: admin / sentinel)');
+        setLoginError('Invalid username or password.');
       }
     } catch {
-      // Offline fallback login for demo
-      if (username === 'admin' && password === 'sentinel') {
-        const mockToken = 'mock_jwt_token_for_offline_demo';
-        setToken(mockToken);
-        localStorage.setItem('sentinel_jwt', mockToken);
-        addLogLine('[Auth] Gateway offline. Mock offline administrative session started.', 'warn');
-      } else {
-        setLoginError('Could not reach gateway server. Ensure gateway is running on port 3000.');
-      }
+      setLoginError('Could not reach gateway server. Ensure gateway is running on port 3000.');
     }
   };
 
@@ -168,135 +159,118 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         setGatewayStatus('online');
-        setAlgorithm(data.gateway.algorithm);
-        setBackends(data.gateway.backends);
-        enableMockFallback.current = false;
+        setApiError(null);
+        if (data.loadBalancing?.algorithm) {
+          setAlgorithm(data.loadBalancing.algorithm);
+        }
+        const pool = Array.isArray(data.backends?.pool) ? data.backends.pool : [];
+        setBackends(pool.map((b: any) => ({
+          id: b.id,
+          name: b.id,
+          url: b.url,
+          weight: b.weight ?? 1,
+          activeConnections: b.activeConnections ?? 0,
+          performanceScore: b.performanceScore ?? 100,
+          healthy: Boolean(b.healthy),
+          overrideStatus: b.healthState === 'unhealthy' ? 'unhealthy' : null,
+          successRate: b.healthy ? 100 : 0,
+        })));
+      } else {
+        setGatewayStatus('offline');
+        setApiError(`Gateway /api/status returned HTTP ${res.status}`);
       }
     } catch {
       setGatewayStatus('offline');
-      if (enableMockFallback.current) {
-        loadMockData();
-      }
+      setApiError('Gateway unreachable at http://localhost:3000. Live telemetry paused.');
     }
   };
 
   // Load Telemetry data
   const refreshTelemetryData = async () => {
-    if (gatewayStatus === 'offline' && enableMockFallback.current) return;
+    if (gatewayStatus === 'offline') return;
     try {
       // 1. Realtime summary
       const rtRes = await apiFetch('/api/analytics/realtime');
       if (rtRes.ok) {
         const data = await rtRes.json();
-        if (data.dbConnected) setTelemetry(data.summary);
+        if (data.summary) setTelemetry(data.summary);
+      } else {
+        setApiError(`Analytics realtime failed (HTTP ${rtRes.status})`);
       }
       // 2. Historical timeline
       const histRes = await apiFetch('/api/analytics/historical');
       if (histRes.ok) {
         const data = await histRes.json();
-        if (data.dbConnected) setHistoricalTimeline(data.timeline);
+        if (Array.isArray(data.timeline)) setHistoricalTimeline(data.timeline);
       }
       // 3. Backend workload
       const beRes = await apiFetch('/api/analytics/backends');
       if (beRes.ok) {
         const data = await beRes.json();
-        if (data.dbConnected) setBackendStats(data.backends);
+        if (Array.isArray(data.backends)) setBackendStats(data.backends);
       }
       // 4. Blocklist IP list
       const blRes = await apiFetch('/api/security/blocklist');
       if (blRes.ok) {
-        const list = await blRes.json();
-        setBlockedIps(list);
+        const data = await blRes.json();
+        setBlockedIps(Array.isArray(data) ? data : (data.blocklist || []));
       }
-      // 5. WAF Logs
-      const logsRes = await apiFetch('/api/security/logs');
+      // 5. Security Events (WAF / Rate limit / Blocklist)
+      const logsRes = await apiFetch('/api/security/events');
       if (logsRes.ok) {
-        const logs = await logsRes.json();
-        setWafLogs(logs);
+        const data = await logsRes.json();
+        setWafLogs(Array.isArray(data) ? data : (data.events || []));
       }
     } catch (err: any) {
+      setApiError(`Failed to refresh telemetry: ${err.message}`);
       addLogLine(`[Telemetry] Failed to refresh live metrics: ${err.message}`, 'error');
     }
   };
 
-  // Mock initializations for standalone/offline dashboard demo
-  const loadMockData = () => {
-    setAlgorithm('weighted-round-robin');
-    setBackends([
-      { id: 'backend-1', name: 'backend-1', url: 'http://localhost:4001', weight: 3, activeConnections: 2, performanceScore: 94, healthy: true, successRate: 100 },
-      { id: 'backend-2', name: 'backend-2', url: 'http://localhost:4002', weight: 2, activeConnections: 5, performanceScore: 82, healthy: true, successRate: 98 },
-      { id: 'backend-3', name: 'backend-3', url: 'http://localhost:4003', weight: 1, activeConnections: 1, performanceScore: 40, healthy: false, successRate: 72 },
-    ]);
-    setTelemetry({
-      throughputRps: 1.84,
-      averageLatencyMs: 14.28,
-      successRate: 99.4,
-      cacheHitRatio: 64.2,
-      totalRequests: 824,
-    });
-    setHistoricalTimeline([
-      { timeBucket: '10:00', requestCount: 84, averageLatencyMs: 16.2, errorRate: 0, cacheHitRatio: 62 },
-      { timeBucket: '10:01', requestCount: 112, averageLatencyMs: 12.8, errorRate: 1.2, cacheHitRatio: 65 },
-      { timeBucket: '10:02', requestCount: 95, averageLatencyMs: 14.1, errorRate: 0.8, cacheHitRatio: 60 },
-      { timeBucket: '10:03', requestCount: 130, averageLatencyMs: 11.2, errorRate: 0, cacheHitRatio: 72 },
-      { timeBucket: '10:04', requestCount: 145, averageLatencyMs: 18.5, errorRate: 2.1, cacheHitRatio: 58 },
-    ]);
-    setBackendStats([
-      { backendId: 'backend-1', backendUrl: 'http://localhost:4001', requestCount: 420, averageLatencyMs: 8.4, errorCount: 0, cacheHitCount: 310 },
-      { backendId: 'backend-2', backendUrl: 'http://localhost:4002', requestCount: 280, averageLatencyMs: 14.8, errorCount: 4, cacheHitCount: 160 },
-      { backendId: 'backend-3', backendUrl: 'http://localhost:4003', requestCount: 124, averageLatencyMs: 94.2, errorCount: 12, cacheHitCount: 12 },
-    ]);
-    setBlockedIps(['192.168.1.105', '45.227.254.12']);
-    setWafLogs([
-      { id: '1', type: 'sqli', ip: '104.244.42.1', path: '/api/users', method: 'GET', userAgent: 'sqlmap/1.4', details: { reason: 'SQL injection signature detected in query string parameters' }, timestamp: new Date(Date.now() - 4 * 60 * 1000).toISOString() },
-      { id: '2', type: 'xss', ip: '198.51.100.12', path: '/', method: 'GET', userAgent: 'Mozilla/5.0', details: { reason: 'XSS script block found in URL body payload' }, timestamp: new Date(Date.now() - 15 * 60 * 1000).toISOString() },
-      { id: '3', type: 'rate-limit', ip: '203.0.113.88', path: '/api/security/login', method: 'POST', userAgent: 'Mozilla/5.0', details: { reason: 'Client throughput exceeded 100 requests per minute configuration limit' }, timestamp: new Date(Date.now() - 25 * 60 * 1000).toISOString() },
-    ]);
-  };
-
   // Mutation: Change routing algorithm
   const handleAlgorithmChange = async (newAlgo: string) => {
-    setAlgorithm(newAlgo);
     addLogLine(`[Gateway] Dispatching dynamic algorithm transition to: ${newAlgo}`, 'info');
-    if (gatewayStatus === 'offline') {
-      addLogLine('[Gateway] Offline mode active. Algorithm status updated locally.', 'warn');
-      return;
-    }
     try {
       const res = await apiFetch('/api/admin/algorithm', {
         method: 'PUT',
         body: JSON.stringify({ algorithm: newAlgo }),
       });
       if (res.ok) {
+        setAlgorithm(newAlgo);
+        setApiError(null);
         addLogLine(`[Gateway] Successfully configured routing load balancer mode to: ${newAlgo}`, 'info');
         refreshGatewayData();
       } else {
-        addLogLine('[Gateway] Fails to reconfigure load balancer. Check credentials.', 'error');
+        const msg = `Failed to update algorithm (HTTP ${res.status}). Check admin credentials.`;
+        setApiError(msg);
+        addLogLine(`[Gateway] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`HTTP network failure updating algorithm: ${err.message}`);
       addLogLine(`[Gateway] HTTP network failure updating algorithm: ${err.message}`, 'error');
     }
   };
 
-  // Mutation: Force node unhealthy status override
+  // Mutation: Force node health status override (POST /api/health/{id}/override)
   const handleNodeOverride = async (backendId: string, status: string | null) => {
-    addLogLine(`[Pools] Dispatching server status override for ${backendId} to ${status || 'default'}`, 'info');
-    if (gatewayStatus === 'offline') {
-      setBackends(prev => prev.map(s => s.id === backendId ? { ...s, healthy: status === 'healthy' ? true : status === 'unhealthy' ? false : s.healthy, overrideStatus: status } : s));
-      return;
-    }
+    const healthy = status !== 'unhealthy';
+    addLogLine(`[Pools] Dispatching health override for ${backendId} (healthy=${healthy})`, 'info');
     try {
-      const res = await apiFetch('/api/health/override', {
+      const res = await apiFetch(`/api/health/${encodeURIComponent(backendId)}/override`, {
         method: 'POST',
-        body: JSON.stringify({ backendId, status }),
+        body: JSON.stringify({ healthy }),
       });
       if (res.ok) {
-        addLogLine(`[Pools] Node status override confirmed for ${backendId}`, 'info');
+        setApiError(null);
+        addLogLine(`[Pools] Node health override confirmed for ${backendId}`, 'info');
         refreshGatewayData();
       } else {
-        addLogLine('[Pools] Override forbidden. Ensure valid admin auth header present.', 'error');
+        const msg = `Override failed for ${backendId} (HTTP ${res.status}). Ensure valid admin auth header present.`;
+        setApiError(msg);
+        addLogLine(`[Pools] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`Node override failed: ${err.message}`);
       addLogLine(`[Pools] Node override failed: ${err.message}`, 'error');
     }
   };
@@ -307,86 +281,89 @@ export default function App() {
     if (!targetBlockIp.trim()) return;
     const ip = targetBlockIp.trim();
     addLogLine(`[Firewall] Instructing gateway to block client IP address: ${ip}`, 'warn');
-    if (gatewayStatus === 'offline') {
-      setBlockedIps(prev => [...prev, ip]);
-      setTargetBlockIp('');
-      return;
-    }
     try {
       const res = await apiFetch('/api/security/blocklist', {
         method: 'POST',
         body: JSON.stringify({ ip }),
       });
       if (res.ok) {
+        setApiError(null);
         addLogLine(`[Firewall] Blocklisted IP address successfully: ${ip}`, 'info');
         setTargetBlockIp('');
         refreshTelemetryData();
       } else {
-        addLogLine('[Firewall] Could not update firewall rules blocklist.', 'error');
+        const msg = `Could not block IP ${ip} (HTTP ${res.status})`;
+        setApiError(msg);
+        addLogLine(`[Firewall] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`Blocklist failed: ${err.message}`);
       addLogLine(`[Firewall] Blocklist failed: ${err.message}`, 'error');
     }
   };
 
-  // Mutation: Unblock IP
+  // Mutation: Unblock IP (DELETE /api/security/blocklist/{ip})
   const handleUnblockIp = async (ip: string) => {
     addLogLine(`[Firewall] Instructing gateway to release client IP: ${ip}`, 'info');
-    if (gatewayStatus === 'offline') {
-      setBlockedIps(prev => prev.filter(x => x !== ip));
-      return;
-    }
     try {
-      const res = await apiFetch('/api/security/blocklist', {
+      const res = await apiFetch(`/api/security/blocklist/${encodeURIComponent(ip)}`, {
         method: 'DELETE',
-        body: JSON.stringify({ ip }),
       });
       if (res.ok) {
+        setApiError(null);
         addLogLine(`[Firewall] IP address released from blocklist: ${ip}`, 'info');
         refreshTelemetryData();
+      } else {
+        const msg = `Failed to unblock IP ${ip} (HTTP ${res.status})`;
+        setApiError(msg);
+        addLogLine(`[Firewall] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`Unblocklist failed: ${err.message}`);
       addLogLine(`[Firewall] Unblocklist failed: ${err.message}`, 'error');
     }
   };
 
-  // Mutation: Invalidate cache database
+  // Mutation: Flush full cache (DELETE /api/cache)
   const handleClearCache = async () => {
     addLogLine('[Cache] Dispatching full cache database FLUSH request', 'warn');
-    if (gatewayStatus === 'offline') {
-      addLogLine('[Cache] Local database cleared successfully.', 'info');
-      return;
-    }
     try {
-      const res = await apiFetch('/api/cache/clear', { method: 'POST' });
+      const res = await apiFetch('/api/cache', { method: 'DELETE' });
       if (res.ok) {
+        setApiError(null);
         addLogLine('[Cache] Cache storage engine cleared successfully.', 'info');
+      } else {
+        const msg = `Cache clear failed (HTTP ${res.status})`;
+        setApiError(msg);
+        addLogLine(`[Cache] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`Cache clear failed: ${err.message}`);
       addLogLine(`[Cache] Cache clear failed: ${err.message}`, 'error');
     }
   };
 
-  // Invalidate cache pattern
+  // Invalidate cache pattern (DELETE /api/cache/invalidate?pattern=...)
   const handleInvalidateCache = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!invalidatePattern.trim()) return;
     const pattern = invalidatePattern.trim();
-    addLogLine(`[Cache] Invaliding pattern: ${pattern}`, 'info');
-    if (gatewayStatus === 'offline') {
-      setInvalidatePattern('');
-      return;
-    }
+    addLogLine(`[Cache] Invalidating pattern: ${pattern}`, 'info');
     try {
-      const res = await apiFetch('/api/cache/invalidate', {
-        method: 'POST',
-        body: JSON.stringify({ pattern }),
+      const res = await apiFetch(`/api/cache/invalidate?pattern=${encodeURIComponent(pattern)}`, {
+        method: 'DELETE',
       });
       if (res.ok) {
+        setApiError(null);
         addLogLine(`[Cache] Invalidated keys matching: ${pattern}`, 'info');
         setInvalidatePattern('');
+      } else {
+        const msg = `Cache invalidation failed (HTTP ${res.status})`;
+        setApiError(msg);
+        addLogLine(`[Cache] ${msg}`, 'error');
       }
     } catch (err: any) {
+      setApiError(`Invalidation failed: ${err.message}`);
       addLogLine(`[Cache] Invalidation failed: ${err.message}`, 'error');
     }
   };
@@ -532,10 +509,15 @@ export default function App() {
           </div>
           
           <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
+            {apiError && (
+              <span style={{ color: 'var(--color-danger)', fontSize: '0.85rem', fontWeight: 600 }}>
+                {apiError}
+              </span>
+            )}
             <div className="header-status">
               <span className={`status-dot ${gatewayStatus === 'online' ? 'active' : ''}`} style={{ backgroundColor: gatewayStatus === 'online' ? 'var(--color-success)' : 'var(--color-danger)' }}></span>
               <span style={{ fontWeight: 600, color: gatewayStatus === 'online' ? '#fff' : 'var(--text-muted)' }}>
-                Gateway: {gatewayStatus === 'online' ? 'ONLINE' : 'MOCK FALLBACK'}
+                Gateway: {gatewayStatus === 'online' ? 'ONLINE' : 'OFFLINE'}
               </span>
             </div>
             
@@ -652,6 +634,7 @@ export default function App() {
                         <option value="weighted-round-robin">Weighted Round Robin</option>
                         <option value="least-connections">Least Connections</option>
                         <option value="ip-hash">IP Hash (Session Affinity)</option>
+                        <option value="consistent-hash">Consistent Hash (MD5 Ring)</option>
                       </select>
                     </div>
 
@@ -700,6 +683,7 @@ export default function App() {
                     <option value="weighted-round-robin">Weighted Round Robin</option>
                     <option value="least-connections">Least Connections</option>
                     <option value="ip-hash">IP Hash</option>
+                    <option value="consistent-hash">Consistent Hash</option>
                   </select>
                 </div>
               </div>

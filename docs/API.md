@@ -13,12 +13,68 @@ All routes below are verified against the Go HTTP router in [main.go](../cmd/sen
 
 | Method | Path | Auth | Purpose & Response |
 |---|---|---|---|
+| `GET` | `/api/status` | None | Public read-only gateway overview (identity, uptime, LB algorithm, backend counts/states/metrics, and Go runtime stats). |
 | `GET` | `/api/status/ping` | None | Liveness check (`200`: `{"status":"ok","timestamp":"..."}`). Exempt from rate limiting and HTTP→HTTPS redirect. |
-| `POST` | `/api/security/login` | None | Authenticates configured `ADMIN_USERNAME` / `ADMIN_PASSWORD` (`200`: `{"token":"...","expiresIn":...,"user":{...}}`; `401` on invalid credentials). |
+| `POST` | `/api/security/login` | None | Authenticates configured `ADMIN_USERNAME` / `ADMIN_PASSWORD` (`200`: `{"token":"..."}`; `401` on invalid credentials). |
 | `GET` | `/api/health` | None | Overall gateway health (`green`/`yellow`/`red`) and backend summary (`200` or `503` when red/empty). |
 | `GET` | `/api/health/backends` | None | Per-backend health snapshots and sliding-window stats (`200`). |
 | `GET` | `/api/health/backends/{id}` | None | Single backend health detail (`200` or `404`). |
 | `GET` | `/api/health/{id}` | None | Alias for `GET /api/health/backends/{id}` (`200` or `404`). |
+
+### `GET /api/status` Schema & Example
+
+`GET /api/status` is intentionally public and read-only (matching `/api/health` and `/api/metrics`) so the dashboard and external monitors can inspect gateway readiness before login. It never exposes secrets, JWT values, environment variables, or raw internal errors.
+
+```json
+{
+  "gateway": {
+    "name": "SentinelADC",
+    "version": "1.0.0",
+    "status": "operational",
+    "uptimeSeconds": 42.5,
+    "timestamp": "2026-12-02T14:00:00Z"
+  },
+  "loadBalancing": {
+    "algorithm": "round-robin"
+  },
+  "backends": {
+    "total": 3,
+    "healthy": 3,
+    "degraded": 0,
+    "unhealthy": 0,
+    "disabled": 0,
+    "draining": 0,
+    "offline": 0,
+    "pool": [
+      {
+        "id": "backend-1",
+        "url": "http://localhost:4001",
+        "weight": 3,
+        "healthy": true,
+        "status": "healthy",
+        "healthState": "healthy",
+        "adminState": "normal",
+        "drainState": "none",
+        "circuitState": "closed",
+        "activeConnections": 0,
+        "averageLatencyMs": 12.0,
+        "performanceScore": 98
+      }
+    ]
+  },
+  "runtime": {
+    "goVersion": "go1.27.4",
+    "os": "linux",
+    "arch": "amd64",
+    "numGoroutine": 18,
+    "numCPU": 8,
+    "heapAllocBytes": 4194304,
+    "totalAllocBytes": 12582912,
+    "sysBytes": 16777216,
+    "numGC": 3
+  }
+}
+```
 
 ---
 

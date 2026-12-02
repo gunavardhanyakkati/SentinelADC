@@ -84,6 +84,12 @@ func (e *Engine) SetAlgorithm(name string) error {
 // 3. Final acquisition is validated atomically by Backend.TryAcquireForRouting().
 // 4. Returns a SelectionResult containing the release closure, which the caller MUST call when finished.
 func (e *Engine) SelectAndAcquire(r *http.Request) (*SelectionResult, error) {
+	return e.SelectAndAcquireExcluding(r, nil)
+}
+
+// SelectAndAcquireExcluding selects and acquires a routable backend while excluding any backend IDs
+// in excluded (e.g., backends that have already failed during an in-progress retry sequence).
+func (e *Engine) SelectAndAcquireExcluding(r *http.Request, excluded map[string]struct{}) (*SelectionResult, error) {
 	candidates := e.pool.RoutableBackends()
 	if len(candidates) == 0 {
 		return nil, ErrNoHealthyBackends
@@ -94,9 +100,19 @@ func (e *Engine) SelectAndAcquire(r *http.Request) (*SelectionResult, error) {
 	strat := e.strategy
 	e.mu.RUnlock()
 
-	// Make a working copy of candidate slice to allow filtering out failed candidates on race
-	available := make([]*backend.Backend, len(candidates))
-	copy(available, candidates)
+	// Make a working copy of candidate slice excluding previously failed backends
+	available := make([]*backend.Backend, 0, len(candidates))
+	for _, c := range candidates {
+		if len(excluded) > 0 {
+			if _, skip := excluded[c.ID()]; skip {
+				continue
+			}
+		}
+		available = append(available, c)
+	}
+	if len(available) == 0 {
+		return nil, ErrNoHealthyBackends
+	}
 
 	var lastReason string
 

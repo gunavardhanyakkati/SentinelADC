@@ -117,18 +117,19 @@ type Backend struct {
 	rawURL string
 	parsed *url.URL
 
-	mu            sync.RWMutex
-	weight        int
-	adminState    AdminState
-	drainState    DrainState
-	drainStart    *time.Time
-	drainEpoch    uint64 // Incremented on every drain start, undrain, or drain replacement
-	healthState   HealthState
-	circuitState  CircuitState
-	circuitEpoch  uint64 // Incremented on every circuit state change
-	halfOpenProbe bool   // True if trial probe in CircuitHalfOpen is currently reserved/active
-	probeEpoch    uint64 // The circuitEpoch when current trial probe was reserved
-	removed       bool   // True if backend was explicitly removed from pool
+	mu                   sync.RWMutex
+	weight               int
+	adminState           AdminState
+	drainState           DrainState
+	drainStart           *time.Time
+	drainEpoch           uint64 // Incremented on every drain start, undrain, or drain replacement
+	healthState          HealthState
+	circuitState         CircuitState
+	circuitEpoch         uint64 // Incremented on every circuit state change
+	halfOpenProbe        bool   // True if trial probe in CircuitHalfOpen is currently reserved/active
+	probeEpoch           uint64 // The circuitEpoch when current trial probe was reserved
+	removed              bool   // True if backend was explicitly removed from pool
+	idempotencySupported bool   // True if backend implements the downstream idempotency contract
 
 	// activeConnections tracks active concurrent requests.
 	// Atomic access ensures lock-free connection counting, but routing acquisition
@@ -361,12 +362,12 @@ func (b *Backend) IsRoutable() bool {
 // Returns a release function if successful, or nil and an error (ErrBackendNotRoutable or ErrBackendRemoved).
 //
 // Concurrency Guarantees:
-// 1. Atomically checked and reserved inside b.mu.Lock().
-// 2. If in CircuitHalfOpen, claims the single trial probe slot (halfOpenProbe = true) and captures probeEpoch.
-//    NOTE: Unlike connection accounting, trial probe outcome must be explicitly reported
-//    via ReportProbeResult(success). Calling the returned release() closure decrements activeConnections
-//    WITHOUT resetting halfOpenProbe, avoiding probe leaking on uncompleted requests.
-// 3. Returns a release closure protected by sync.Once that decrements activeConnections exactly once.
+//  1. Atomically checked and reserved inside b.mu.Lock().
+//  2. If in CircuitHalfOpen, claims the single trial probe slot (halfOpenProbe = true) and captures probeEpoch.
+//     NOTE: Unlike connection accounting, trial probe outcome must be explicitly reported
+//     via ReportProbeResult(success). Calling the returned release() closure decrements activeConnections
+//     WITHOUT resetting halfOpenProbe, avoiding probe leaking on uncompleted requests.
+//  3. Returns a release closure protected by sync.Once that decrements activeConnections exactly once.
 func (b *Backend) TryAcquireForRouting() (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -586,4 +587,18 @@ func (b *Backend) CircuitEpoch() uint64 {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.circuitEpoch
+}
+
+// IdempotencySupported reports whether this backend implements the downstream idempotency contract.
+func (b *Backend) IdempotencySupported() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.idempotencySupported
+}
+
+// SetIdempotencySupported configures whether this backend implements the downstream idempotency contract.
+func (b *Backend) SetIdempotencySupported(supported bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.idempotencySupported = supported
 }
